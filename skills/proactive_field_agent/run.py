@@ -1901,6 +1901,11 @@ def stale_study(finding, now=None):
     return end < today - dt.timedelta(days=RESEARCH_STUDY_STALE_DAYS)
 
 
+# Results that a person reads in the research notebook. They have no sentence for
+# a grower yet, so they never become a message of their own.
+NOTEBOOK_ANALYSES = frozenset({"timed_association", "confirm_association"})
+
+
 def research_findings(params, limit=5, *, field_id=None, include_board_wide=True,
                       excluded_evidence=(), excluded_analyses=(), excluded_kinds=()):
     """Open findings the general engine wants a person to see.
@@ -1935,7 +1940,7 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
                 values.append(research_subject(field_id))
             represented = set(excluded_evidence)
             blocked_kinds = set(excluded_kinds)
-            excluded_kinds = set(excluded_analyses)
+            excluded_kinds = set(excluded_analyses) | NOTEBOOK_ANALYSES
             findings = []
             # Stream until the eligible batch is full. A SQL limit before these
             # gates lets covered, computation-only or already-proposed rows

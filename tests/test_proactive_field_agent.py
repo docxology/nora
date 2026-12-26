@@ -866,6 +866,13 @@ class ProactiveFieldAgentTest(unittest.TestCase):
             [wanted["id"]],
         )
 
+    def test_results_of_the_notebook_do_not_become_messages(self):
+        engine, connection, params = self.research_database()
+        wanted = self.store_delivery_finding(engine, connection, scope="wanted")
+        for analysis in ("timed_association", "confirm_association"):
+            self.store_delivery_finding(engine, connection, scope=analysis, analysis=analysis)
+        self.assertEqual([item["id"] for item in MODULE.research_findings(params, limit=5)], [wanted["id"]])
+
     def test_research_delivery_filters_field_before_limiting(self):
         engine, connection, params = self.research_database()
         wanted = self.store_delivery_finding(engine, connection, scope="wanted")
