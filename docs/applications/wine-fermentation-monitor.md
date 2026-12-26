@@ -12,7 +12,7 @@ Wine fermentation is a perfect long-running experiment for the board: change is 
 - Color drift during extraction or clearing.
 - Stall, overheating, contamination, or overflow risk.
 
-## Why It Is Powerful
+## What It Is For
 
 The board cannot directly measure alcohol conversion from camera alone, but it can infer fermentation phase from multiple weak signals: bubble rate, temperature curve, turbidity clearing, elapsed time, foam/cap behavior, and optional hydrometer/Brix/pH input. picoClaw can reason over those trends without watching every sample.
 

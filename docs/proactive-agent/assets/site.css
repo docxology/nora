@@ -129,28 +129,31 @@ a:hover {
 }
 
 .home-hero {
-  position: relative;
-  min-height: 390px;
-  display: flex;
-  align-items: flex-end;
-  background-image: url("licheerv-nano.jpg");
-  background-position: center 55%;
-  background-size: cover;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 400px;
+  gap: 56px;
+  align-items: center;
+  padding: 60px max(24px, calc((100vw - 1180px) / 2));
+  background: var(--deep);
   color: #ffffff;
 }
 
-.home-hero::before {
-  position: absolute;
-  inset: 0;
-  content: "";
-  background: rgba(6, 15, 10, 0.72);
+.hero-board {
+  margin: 0;
 }
 
-.hero-content {
-  position: relative;
-  width: min(1180px, calc(100% - 48px));
-  margin: 0 auto;
-  padding: 64px 0 50px;
+.hero-board img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 8px;
+}
+
+.hero-board figcaption {
+  margin-top: 10px;
+  color: #a6b6ac;
+  font-size: 14px;
 }
 
 .eyebrow {
@@ -162,16 +165,13 @@ a:hover {
   text-transform: uppercase;
 }
 
-.home-hero .eyebrow {
-  color: #9ee2b9;
-}
-
 .home-hero h1 {
   max-width: 770px;
   margin: 0;
   color: #ffffff;
-  font-size: 52px;
-  line-height: 1.05;
+  font-size: 46px;
+  line-height: 1.12;
+  text-wrap: balance;
 }
 
 .home-hero p:not(.eyebrow) {
@@ -290,22 +290,6 @@ a:hover {
   color: var(--green-dark);
   background: var(--green-soft);
   font-weight: 720;
-}
-
-.sidebar-note {
-  display: grid;
-  gap: 5px;
-  margin-top: 26px;
-  padding: 14px;
-  border: 1px solid #bdd2c4;
-  border-radius: 6px;
-  background: #edf6f0;
-  font-size: 13px;
-  line-height: 1.5;
-}
-
-.sidebar-note span {
-  color: var(--muted);
 }
 
 .content {
@@ -474,6 +458,10 @@ a:hover {
   text-align: center;
 }
 
+.site-footer a {
+  color: #c8d6ce;
+}
+
 .site-footer p {
   max-width: 760px;
   margin: 0 auto;
@@ -493,13 +481,9 @@ a:hover {
   }
 
   .home-hero {
-    min-height: 350px;
-    background-position: 48% center;
-  }
-
-  .hero-content {
-    width: calc(100% - 36px);
-    padding: 44px 0 38px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 30px;
+    padding: 40px 18px 34px;
   }
 
   .home-hero h1 {

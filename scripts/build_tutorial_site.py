@@ -70,6 +70,7 @@ def rewrite_links(body: str) -> str:
         "../applications/vineyard-disease-risk-models.md",
         f"{REPO_URL}/blob/main/docs/applications/vineyard-disease-risk-models.md",
     )
+    body = body.replace("(../../examples/", f"({REPO_URL}/blob/main/examples/")
     body = re.sub(r"\((\d{2}-[a-z0-9-]+)\.md([#)])", r"(\1.html\2", body)
     # Chapters may link back to the tutorial home page.
     return re.sub(r"\(index\.md([#)])", r"(index.html\1", body)
@@ -101,7 +102,7 @@ def nav_items(pages: list[Page], current: Page, mobile: bool = False) -> str:
             f"{html.escape(label)}</a>"
         )
     wrapper = "mobile-chapter-links" if mobile else "chapter-links"
-    return f'<nav class="{wrapper}" aria-label="Tutorial chapters">' + "".join(links) + "</nav>"
+    return f'<nav class="{wrapper}" aria-label="Guide">' + "".join(links) + "</nav>"
 
 
 def chapter_footer(pages: list[Page], current: Page) -> str:
@@ -138,14 +139,17 @@ def render_page(pages: list[Page], page: Page) -> str:
         heading = f"""
         <header class="home-hero">
           <div class="hero-content">
-            <p class="eyebrow">{html.escape(page.eyebrow)}</p>
             <h1>{html.escape(page.title)}</h1>
             <p>{html.escape(page.summary)}</p>
             <div class="hero-links">
-              <a class="primary-link" href="01-reasoning-and-execution.html">Start chapter 1</a>
-              <a class="secondary-link" href="{REPO_URL}">View source</a>
+              <a class="primary-link" href="#try-it">Try it</a>
+              <a class="secondary-link" href="{REPO_URL}/blob/main/INSTALL_BOARD.md">Install on a board</a>
             </div>
           </div>
+          <figure class="hero-board">
+            <img src="assets/licheerv-nano.jpg" alt="LicheeRV Nano with a camera and an antenna, beside a pen and a coin">
+            <figcaption>The board: LicheeRV Nano, 256 MB of memory</figcaption>
+          </figure>
         </header>
         """
     else:
@@ -165,7 +169,7 @@ def render_page(pages: list[Page], page: Page) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="{html.escape(page.summary)}">
   <meta name="theme-color" content="#0b1410">
-  <title>{html.escape(page.title)} / nora</title>
+  <title>{html.escape("nora: " + page.title if page.order == 0 else page.title + " / nora")}</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="{home_class.strip()}">
@@ -180,17 +184,13 @@ def render_page(pages: list[Page], page: Page) -> str:
   </header>
   {heading}
   <details class="mobile-nav">
-    <summary>Browse chapters</summary>
+    <summary>Guide</summary>
     {nav_items(pages, page, mobile=True)}
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
-      <p class="sidebar-label">Tutorial chapters</p>
+      <p class="sidebar-label">Guide</p>
       {nav_items(pages, page)}
-      <div class="sidebar-note">
-        <strong>Evidence rule</strong>
-        <span>Observed, confirmed, sourced, and proposed are different states.</span>
-      </div>
     </aside>
     <main id="content" class="content">
       {content}
@@ -198,7 +198,7 @@ def render_page(pages: list[Page], page: Page) -> str:
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>nora is developed at <a href="{REPO_URL}">github.com/vbaulin/nora</a>. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="t d">
+<title id="t">Finding what moves the temperature</title>
+<desc id="d">Heater power and temperature over time. The peaks of the temperature come three samples after the peaks of the heater.</desc>
+<defs><marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,4.5 L0,9 Z" fill="#2f7d55"/></marker></defs>
+<rect width="1200" height="480" rx="10" fill="#f5f7f5"/>
+<text x="40" y="46" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="24" font-weight="650" fill="#17231c" text-anchor="start" >Finding what moves the temperature</text>
+<path d="M40,212 h700" stroke="#d4ddd7"/>
+<path d="M40.0,207.0 L56.3,189.0 L72.6,163.7 L88.8,208.7 L105.1,136.9 L121.4,182.9 L137.7,195.8 L154.0,172.2 L170.2,168.9 L186.5,170.6 L202.8,212.0 L219.1,175.8 L235.3,92.0 L251.6,209.6 L267.9,178.2 L284.2,201.5 L300.5,128.3 L316.7,175.8 L333.0,150.5 L349.3,160.0 L365.6,156.4 L381.9,185.5 L398.1,168.7 L414.4,191.1 L430.7,160.9 L447.0,149.1 L463.3,171.2 L479.5,184.2 L495.8,169.7 L512.1,204.8 L528.4,171.4 L544.7,198.4 L560.9,147.5 L577.2,141.5 L593.5,147.6 L609.8,198.9 L626.0,136.5 L642.3,159.4 L658.6,155.4 L674.9,199.2 L691.2,112.6 L707.4,136.3 L723.7,193.3 L740.0,139.7" fill="none" stroke="#a66d11" stroke-width="2" stroke-linejoin="round"/>
+<path d="M40,382 h700" stroke="#d4ddd7"/>
+<path d="M40.0,340.6 L56.3,353.1 L72.6,335.3 L88.8,366.9 L105.1,348.2 L121.4,313.4 L137.7,382.0 L154.0,310.0 L170.2,344.7 L186.5,374.9 L202.8,341.3 L219.1,342.7 L235.3,338.8 L251.6,378.8 L267.9,340.6 L284.2,262.0 L300.5,378.1 L316.7,338.6 L333.0,367.9 L349.3,298.5 L365.6,339.9 L381.9,315.9 L398.1,327.3 L414.4,332.8 L430.7,341.2 L447.0,331.1 L463.3,351.8 L479.5,334.6 L495.8,311.6 L512.1,321.3 L528.4,345.6 L544.7,338.5 L560.9,364.8 L577.2,344.8 L593.5,366.2 L609.8,315.5 L626.0,319.0 L642.3,318.5 L658.6,347.7 L674.9,310.2 L691.2,323.7 L707.4,325.1 L723.7,368.4 L740.0,280.3" fill="none" stroke="#2f7d55" stroke-width="2" stroke-linejoin="round"/>
+<text x="40" y="80" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="650" fill="#a66d11" text-anchor="start" >Heater power</text>
+<text x="40" y="250" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="650" fill="#2f7d55" text-anchor="start" >Temperature</text>
+<path d="M235.3,99.0 L284.2,252.0" stroke="#5a6860" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#a)"/>
+<path d="M300.5,135.3 L349.3,288.5" stroke="#5a6860" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#a)"/>
+<path d="M626.0,143.5 L674.9,300.2" stroke="#5a6860" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#a)"/>
+<text x="390" y="412" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="400" fill="#5a6860" text-anchor="middle" >Time, 44 samples</text>
+<text x="790" y="118" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="21" font-weight="650" fill="#17231c" text-anchor="start" >Found</text>
+<text x="790" y="146" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >Temperature follows the heater</text>
+<text x="790" y="172" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >three samples later.</text>
+<text x="790" y="226" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="21" font-weight="650" fill="#17231c" text-anchor="start" >Confirmed</text>
+<text x="790" y="254" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >The same test, with the delay and</text>
+<text x="790" y="280" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >direction fixed, passed on 30 new</text>
+<text x="790" y="306" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >pairs of changes.</text>
+<text x="790" y="360" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="21" font-weight="650" fill="#17231c" text-anchor="start" >Set aside</text>
+<text x="790" y="388" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="19" font-weight="400" fill="#17231c" text-anchor="start" >No relationship with the stirrer speed.</text>
+<text x="40" y="448" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="start" >Plotted from the simulated bench. Nora was not told which signals belong together.</text>
+</svg>

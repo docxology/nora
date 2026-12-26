@@ -18,7 +18,7 @@ Scientific reflexes are small universal skills that make every application smart
 - `causal_hypothesis_link`: connect events, interventions, and outcomes.
 - `alert_explainer`: turn threshold alerts into evidence-backed explanations.
 
-## Why They Are Powerful
+## What It Is For
 
 These skills give the board local judgment. picoClaw can ask for high-level behavior such as "watch carefully when things change" instead of writing a rigid interval forever.
 

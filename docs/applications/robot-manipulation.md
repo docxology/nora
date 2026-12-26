@@ -14,7 +14,7 @@ The board can act as a local perception and reflex layer for simple robotics. pi
 - Camera-guided calibration targets.
 - Local stop conditions for safety and precision.
 
-## Why It Is Powerful
+## What It Is For
 
 Robot manipulation should not round-trip through an LLM for every correction. The board can see, move, verify, and retry locally. picoClaw only needs the final evidence or a failure summary.
 

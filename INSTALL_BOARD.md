@@ -1,85 +1,105 @@
-# 🛠️ Installation on LicheeRV Nano
+# Install Nora on a LicheeRV Nano
 
-This guide describes how to deploy **nano-os-agent** to your LicheeRV Nano board.
+You need the board, a microSD card with the system of the board and Python 3,
+and a computer on the same network with [Go](https://go.dev/dl) 1.21 or later.
+To write the system to a card, follow the
+[guide of the manufacturer](https://wiki.sipeed.com/hardware/en/lichee/RV_Nano/1_intro.html).
 
-## 1. Prerequisites
+## 1. Find the board
 
-*   A LicheeRV Nano board (SG2002).
-*   Correct library environment. The orchestrator requires several libraries to be present on the board.
-
-## 2. Prepare the Environment
-
-Download and extract the required library patches from [drive](https://drive.google.com/file/d/1nhWBeKPAJ9O-7zXrXu0uMwNdArOiBBLm/view?usp=drive_link) as explained in [this manual](https://habr.com/ru/articles/880230/) once on the board to root/:
+Write the address of the board in place of `BOARD_IP`:
 
 ```bash
-# On the board
-cd /root
-unzip required_libs.zip
+ssh root@BOARD_IP "uname -m; python3 --version"
 ```
 
-**IMPORTANT**: Ensure your `LD_LIBRARY_PATH` includes these patched libraries. Add this to your `/etc/profile` or `.bashrc`:
+The answer is `riscv64` and a version of Python 3.
+
+## 2. Build and copy
+
+On your computer:
 
 ```bash
-export LD_LIBRARY_PATH=/root/libs_patch/lib:/root/libs_patch/middleware_v2:/root/libs_patch/middleware_v2_3rd:/root/libs_patch/tpu_sdk_libs:/root/libs_patch:/root/libs_patch/opencv
+git clone https://github.com/vbaulin/nora.git
 ```
-
-Forked version of OpenCV-mobile can be found [here]
-(https://drive.google.com/file/d/1dW5j6Z-oTjgFVn3bI_piCI6ORJamrKq9/view).
-Add this folder to root/
-
-**Note on /mnt/data**: Some board images store proprietary sensor configurations (e.g., `sensor_cfg.ini`) and factory binaries in `/mnt/data/`. The **nano-os-agent** is designed to automatically detect and utilize these assets if present.
-
-This ensures the correct and compatible versions of libraries (OpenCV Mobile, TDL SDK and others) are available for the nano-os-agent.
-
-## 3. Essential: Configure CMA Memory
-
-The LicheeRV Nano (SG2002) requires reserved **Contiguous Memory Allocator (CMA)** space for the CSI camera and NPU to function. If `CmaTotal` is 0, vision tasks will fail with `vb_ioctl_init NG`.
-
-1.  Check your current CMA: `cat /proc/meminfo | grep Cma`
-2.  If it is 0, add `cma=64M` (or `cma=128M`) to your kernel boot arguments.
-3.  On most images, edit `/boot/extlinux/extlinux.conf`:
-    ```text
-    append root=/dev/mmcblk0p2 ... cma=64M
-    ```
-4.  Reboot the board.
-
-## 4. Deploy the Binary
-
-Cross-compile the binary on your host machine and transfer it via `scp`:
 
 ```bash
-# On your host machine
-GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build -o nano-os-agent main.go
-scp nano-os-agent root@<board_ip>:/root/nano-os-agent
+cd nora && GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build -o nano-os-agent main.go
 ```
-
-Because we are using CGO_ENABLED=0, the Go compiler statically links the yaml.v3 library directly into the nano-os-agent binary. The board does not need to have Go or any YAML libraries installed
-
-## 5. Provision Vineyard Guard on an Existing SD Card
-
-This step is required only when the board will run the Vineyard Guard
-application. The application brings its own set-up: its repository holds, in
-its `board/` folder, the command that copies its skills and scheduler together
-with this repository's general parts to a board (`board/scripts/init_vineyard_board.py`)
-and the guide to it (`board/docs/vineyard-sd-card-provisioning.md`). Nothing of
-one vineyard is kept in this repository.
-
-## 6. Initialize Hardware
-
-Before running vision tasks, you must initialize the CSI camera sensor. This is usually done via a one-time probe or by running the `sensor_test` utility:
 
 ```bash
-# On the board
-chmod +x /root/nano-os-agent
-/root/nano-os-agent --init-sensor  # If implemented
+ssh root@BOARD_IP "mkdir -p /root/nano-os-agent"
 ```
-
-## 7. Usage
-
-Run the agent in orchestrator mode:
 
 ```bash
-/root/nano-os-agent
+scp -r nano-os-agent program.yaml skills tasks root@BOARD_IP:/root/nano-os-agent/
 ```
 
-The agent will begin scanning `tasks/*.yaml` and executing its research agenda.
+The program finds `skills` and `tasks` beside itself.
+
+## 3. Look for equipment
+
+```bash
+ssh root@BOARD_IP "echo '{\"mode\":\"find\"}' | /root/nano-os-agent/skills/learn_equipment/run.sh"
+```
+
+The answer lists every connected instrument. The temperature of the board
+itself is usually there, so the next step works before anything is connected.
+
+## 4. Start the first study
+
+Experiment files with `status: template` wait. Set the study to `pending`:
+
+```bash
+ssh root@BOARD_IP "sed -i 's/status: template/status: pending/' /root/nano-os-agent/tasks/030_learn_equipment_and_research.yaml"
+```
+
+```bash
+ssh root@BOARD_IP "cd /root/nano-os-agent && nohup ./nano-os-agent > /tmp/nora.log 2>&1 &"
+```
+
+It learns what is connected and takes a reading every five minutes for a day.
+
+## 5. Read the results
+
+```bash
+ssh root@BOARD_IP "tail -n 3 /tmp/monitors/*.jsonl"
+```
+
+```bash
+ssh root@BOARD_IP "echo '{\"mode\":\"notebook\"}' | /root/nano-os-agent/skills/research_agent/run.sh"
+```
+
+The first relationships need forty readings, a little over three hours.
+
+`/tmp` is emptied when the board restarts. For a long study, set `journal_dir`
+in the experiment file to a folder on the card, for example
+`/root/nano-os-agent/journals`.
+
+## Camera and neural processor
+
+These need the libraries of the chip manufacturer and reserved memory. Do this
+only if the study uses images.
+
+1. Check the reserved memory with `grep Cma /proc/meminfo`. If `CmaTotal` is 0,
+   add `cma=64M` to the kernel arguments (`/boot/extlinux/extlinux.conf` on most
+   systems) and restart.
+2. Copy the [library package](https://drive.google.com/file/d/1nhWBeKPAJ9O-7zXrXu0uMwNdArOiBBLm/view)
+   to `/root` and unpack it there. [Background, in Russian](https://habr.com/ru/articles/880230/)
+3. Copy the [OpenCV build for this board](https://drive.google.com/file/d/1dW5j6Z-oTjgFVn3bI_piCI6ORJamrKq9/view)
+   to `/root`.
+
+The skills find the libraries under `/root/libs_patch`.
+
+## If something does not work
+
+| What you see | What to do |
+|---|---|
+| `Exec format error` | The program was built for another computer. Repeat step 2 with `GOARCH=riscv64`. |
+| `python3: not found` | The system on the card has no Python. Use a system image of the manufacturer that has it. |
+| An instrument is not listed | Check the cable and `ls /dev/i2c-* /dev/ttyUSB* /dev/ttyACM*`. |
+| It is under `needs_a_reader` | Nora has no reader for this part. See [learning equipment](skills/learn_equipment/SKILL.md). |
+| The date is 1970 | The board has no internet time. Set it with `date -s`. |
+
+An application such as Vineyard Guard brings its own installation, in its own
+repository.

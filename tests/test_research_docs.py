@@ -13,13 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ResearchDocumentationTest(unittest.TestCase):
-    def test_readme_shows_current_hardware_before_setup_example(self):
+    def test_readme_names_the_board_and_a_first_run(self):
         readme = (ROOT / "README.md").read_text()
-        introduction = readme.split("## Try the Research Engine", 1)[0]
-        self.assertIn('src="assets/readme/licheerv-nano.jpg"', introduction)
-        self.assertIn("current hardware implementation", introduction)
-        self.assertIn("**LicheeRV Nano (SG2002, 256 MB RAM)**", introduction)
-        self.assertTrue((ROOT / "assets/readme/licheerv-nano.jpg").is_file())
+        self.assertIn('src="assets/readme/licheerv-nano.jpg"', readme)
+        self.assertIn("LicheeRV Nano (SG2002, 256 MB of memory)", readme)
+        self.assertIn("python3 examples/virtual_bench.py", readme)
+        self.assertTrue((ROOT / "examples/virtual_bench.py").is_file())
 
     def test_readme_links_and_diagram_sources_resolve(self):
         readme = (ROOT / "README.md").read_text()
@@ -37,9 +36,9 @@ class ResearchDocumentationTest(unittest.TestCase):
                     self.assertIn("viewBox", root.attrib)
                     self.assertIsNotNone(root.find("{http://www.w3.org/2000/svg}title"))
 
-    def test_readme_demo_runs_without_an_application(self):
-        readme = (ROOT / "README.md").read_text()
-        sample = re.search(r"python3 - <<'PY'\n(.*?)\nPY", readme, re.S).group(1)
+    def test_guide_example_runs_without_an_application(self):
+        guide = (ROOT / "docs/proactive-agent/06-research-and-adaptation.md").read_text()
+        sample = re.search(r"python3 - <<'PY'\n(.*?)\nPY", guide, re.S).group(1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "monitors").mkdir()

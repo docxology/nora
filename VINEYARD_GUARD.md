@@ -285,7 +285,7 @@ day of the first spots per field, the clean inspections before it, and the
 treatment days. It states no risk.
 
 ```text
-Míldiu · La Granada (N1–N5)
+Míldiu · Vinya Nord (N1–N5)
 Heu vist ja les primeres taques d'oli aquesta campanya?
 
 Responeu, per exemple:
@@ -446,3 +446,84 @@ nano-os-agent skills directory exists
 ```
 
 The currently verified board satisfies these checks.
+
+## Studies the board keeps current
+
+Goidanich's `season_history.py` rebuilds every season, the current one
+included, from observed weather through the same model code. It covers the
+board's own station and one or more public comparison stations
+(`research.comparison_stations` in `agent_config.yaml`), writes to a separate
+`season_history.db`, and takes one station-season per idle step. The pack
+declares standing studies over that dataset:
+
+- disease pressure and weather this month, against the previous month and the
+  same days of earlier seasons, and season to date;
+- this site against a nearby public station and this season against the last
+  one, over the season and month by month;
+- the board's own risk record against a recomputation from the complete public
+  record, with a check of the hours stored for every day.
+
+For the second group, `season_history.py` also stores replays: the station
+recomputed with this field's run of favourable hours, with its heat days, with
+its wetness, and so on, one condition at a time. The engine reads the cause of
+a difference from those. The recomputation uses weather alone, so the pack
+tells the engine about treatments and leaf-wetness confirmations the grower
+reported; a sprayed field whose index was reset is not reported as a fault.
+
+## Outside the growing season
+
+The disease models describe a crop in leaf. In December a "high" powdery index
+or a ripening summary says nothing about a dormant vine, so outside the season
+the adapter calculates no disease model and sends no disease message. Each
+field's season comes from the application's own definition (Goidanich's
+`season_gate.py`: 1 April to 30 September unless the field metadata says
+otherwise). The board is in season while any of its fields is.
+
+The daily refresh follows each field's own season (the `season` mode returns
+every field's window under `fields`):
+
+- while yesterday, the day the refresh brings the record up to, is a day of
+  the field's season, the refresh is the full one: the forecast, reports for
+  the three diseases, and training. The season's last day is refreshed on the
+  morning after it, like any day;
+- otherwise the field repository's refresh is run once for the field, and it
+  keeps the weather the next season needs and calculates no model. No
+  forecast, no report, no black-rot run, no training. Nothing of the finished
+  season is calculated again: hours the archive completes or corrects later
+  are stored, and the season's model rows stay as its last refresh left them.
+
+The daily disease summary and the black-rot alert tell what the morning's
+refresh calculated. They are made on a day of a field's season whose yesterday
+was one too: from the season's second day to its last. On its first morning
+no day of the season has been recorded yet, and the log says that the first
+summary is made the next day.
+
+The ripening-conditions summary and the questions about the models (leaf
+wetness, a model that looks wrong) are not asked outside the season, and any
+of them still waiting in the queue is closed as `out_of_season`. The season
+history, the research studies and the synchronization with the shared
+database run all year. An investigation the grower asks for is always
+answered.
+
+A grower who asks for a disease report outside the season is told so in their
+language, with the season's dates, by `daily_vineyard_briefing` and
+`black_rot_risk` (status `out_of_season`): it is not a fault, and not a
+report that is on its way.
+
+A season that cannot be told (no definition, an unreadable one) switches
+nothing off: every field is refreshed in full and the messages go out. With a
+field agent that tells the board's season and no field's own, every field is
+refreshed in full and the messages follow the board's season. A field
+repository that does not know the off-season step calculates its models as
+before, and the log says so. The field repository reads a field's season
+itself, and it is the one that calculates: where it answers that a day is
+outside the season and the scheduler read it as inside, its answer is
+followed, the weather is kept, and nothing is tried again.
+
+```json
+{"mode":"season"}
+```
+
+returns the window and whether the board is inside it. A board whose season
+definition cannot be read behaves as in season: an unreadable file must not
+silence a warning.

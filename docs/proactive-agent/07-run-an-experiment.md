@@ -1,21 +1,29 @@
 ---
-title: Run Your First Observer
-summary: Start with a local journal, move to a board, and connect a measured change to a controlled follow-up.
+title: Run Your First Study
+summary: Start on a laptop, then let a board learn its instruments and study them.
 order: 7
 eyebrow: Chapter 7
 ---
 
-# Run Your First Observer
+# Run Your First Study
 
-This chapter is the operational path from nothing to a board that studies its
-own measurements. Everything up to hardware runs on a laptop with Python 3
-alone. No board, no install, no keys.
+The first part runs on a laptop with Python 3.
 
 ## Part 1: On your laptop
 
-### Run one analysis
+### The simulated bench
 
-From the repository root, ask a question about a file you make yourself:
+```bash
+python3 examples/virtual_bench.py
+```
+
+Nora learns a lamp and a light meter, learns to read a reactor, and finds what
+moves its temperature.
+
+### Your own data
+
+Write one JSON object with a time on each line. This makes an example, a scale
+whose reading jumps by 14 g:
 
 ```bash
 mkdir -p /tmp/nora-lab && python3 - <<'PY'
@@ -33,61 +41,37 @@ PY
 printf '%s' '{"mode":"investigate","state_dir":"/tmp/nora-lab/state","analysis":"level_shift","subject":"scale","params":{"source":{"kind":"journal","path":"/tmp/nora-lab/scale.jsonl"},"key":"weight_g"}}' | ./skills/research_agent/run.sh
 ```
 
-The verdict is `material_unresolved`: the second half of the record sits about
-14 g above the first, far beyond the within-half spread. The finding names its
-own limitation: a level shift is a change in the record, not an explanation
-for it.
+The result is `material_unresolved`: the second half of the record is about
+14 g above the first.
 
-### Let it find the question itself
-
-Point a cycle at the directory instead of naming an analysis:
+### Let Nora find the question
 
 ```bash
 printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-lab/state","journal_dirs":"/tmp/nora-lab"}' | ./skills/research_agent/run.sh
 ```
 
-`raised` shows the question the scan wrote for itself. Run the command a second
-time: `raised` and `investigated` are both empty. A question it already knows is
-not news, and a question it could not close is re-checked on an interval,
-every six hours by default, rather than re-derived every cycle.
+`raised` lists the questions Nora found. A question that is already known is
+checked again after some hours, with the new data.
 
-### Read the state
+### Read the results
 
 ```bash
+printf '%s' '{"mode":"notebook","state_dir":"/tmp/nora-lab/state"}' | ./skills/research_agent/run.sh
 printf '%s' '{"mode":"questions","state_dir":"/tmp/nora-lab/state"}' | ./skills/research_agent/run.sh
 printf '%s' '{"mode":"reportable","state_dir":"/tmp/nora-lab/state"}' | ./skills/research_agent/run.sh
 ```
 
-`reportable` is the list an adapter would deliver to a human. Everything else
-stays on the board.
+`notebook` is the page to read, `questions` lists everything that was asked, and
+`reportable` lists what an application would send to a person.
 
 ## Part 2: On the board
 
-### Build
+Install the program with the
+[board guide](https://github.com/vbaulin/nora/blob/main/INSTALL_BOARD.md). It
+ends with the first study running: Nora learns the connected instruments, reads
+them every five minutes and studies the results.
 
-On a development machine with Go 1.21 or later:
-
-```bash
-GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build -o nano-os-agent main.go
-```
-
-Copy the binary and repository runtime to the configured LicheeRV Nano using
-[INSTALL_BOARD.md](https://github.com/vbaulin/nora/blob/main/INSTALL_BOARD.md).
-
-### Verify the services
-
-```bash
-wget -qO- http://127.0.0.1:18790/health
-wget -qO- http://127.0.0.1:18790/ready
-/opt/picoclaw/picoclaw skills list
-```
-
-`/health` shows that the gateway process responds, `/ready` that the runtime can
-serve requests, and the skills list shows the routes to inspect before
-answering any board question. The same evidence is served at
-`http://BOARD_IP:18800/runtime` and `http://BOARD_IP:18800/nano-os-agent`.
-
-### Execute a read-only task
+### Run one experiment by hand
 
 Save this as `/tmp/tutorial_system_snapshot.yaml`:
 
@@ -115,13 +99,11 @@ Run and inspect it:
 tail -1 /root/nano-os-agent/experiments.jsonl 2>/dev/null || tail -1 /tmp/experiments.jsonl
 ```
 
-Confirm the task ID, step counts, verdict, duration, and before/after metrics.
-Do not evaluate success from prose alone.
+The record shows the steps that passed, the duration and the measurements.
 
-### Extend it into a monitor
+### Repeat it
 
-Replace the one-shot system skill with a sensor or scene-observation skill and
-add a bounded repeat block:
+Replace `system_info` with a skill of your own and add a schedule:
 
 ```yaml
 repeat:
@@ -131,49 +113,22 @@ repeat:
   continue_on_fail: true
 ```
 
-Keep the task at `status: template` in version control. Create a pending copy
-only when the board, sensor, interval, storage budget, and stop condition are
-confirmed.
+The research engine reads every journal in `/tmp/monitors`.
 
-### Let the board research the monitor
+### Learn a control
 
-The journal your monitor writes is already a valid research input. Install the
-cycle task:
+Choose something harmless first, such as a small lamp and a light sensor. Write
+the safe range into the request, as in
+[chapter 3](03-skill-lifecycle.md), and stay beside the equipment during the
+first series.
 
-```bash
-cp tasks/029_autonomous_research_cycle.yaml /root/nano-os-agent/tasks/
-```
+## Ideas for a first study
 
-It calls `research_agent mode=cycle` every fifteen minutes against
-`/tmp/monitors`, bounded to three questions and twenty seconds, and appends
-each finding to the same `experiments.jsonl` the executor uses. Findings are
-therefore visible through the existing routes:
+| Subject | What to record | What Nora may find |
+|---|---|---|
+| Room | temperature, humidity, light | how the room follows the weather or the heating |
+| Fermentation | temperature, gas, sound | when activity starts and slows |
+| Machine | sound level, temperature | a change from its normal state |
+| Plant | images, soil moisture | growth, and how it follows water |
 
-```bash
-printf '%s' '{"mode":"reportable"}' | /root/nano-os-agent/skills/research_agent/run.sh
-grep autonomous_research /root/nano-os-agent/experiments.jsonl | tail -3
-```
-
-### Deliver a finding to a human
-
-The engine never sends messages. An adapter reads `reportable`, phrases the
-finding in the operator's language, and asks. Vineyard Guard does this through
-the Telegram outbox; a bench rig might print to a dashboard or open an issue.
-The rule is the same everywhere: state the numbers, order the options by cost,
-and accept "nothing for now" as an answer.
-
-## Cross-domain examples
-
-- **Microscope:** detect focus drift, then propose a focus check before the
-  next high-value sample interval.
-- **Fermentation:** detect a level shift in temperature or bubbling, then ask
-  whether a manual operation occurred.
-- **Machine health:** detect LED or audio drift, then request one bounded
-  physical inspection.
-- **Environmental sensor:** validate identity and ranges, establish a baseline,
-  and change the sampling interval only after a declared trigger.
-
-Each of these is the same engine with different parameters. The next chapter
-shows how a domain declares them.
-
-Next: [adapt it to your own domain](08-vineyard-guard.md).
+Next: [build an application](08-vineyard-guard.md).

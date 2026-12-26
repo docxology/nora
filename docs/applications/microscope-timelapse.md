@@ -11,7 +11,7 @@ nano-os-agent can turn a small board-mounted microscope or macro imaging rig int
 - Treatment/control divergence over time.
 - Endpoint transitions such as color, morphology, density, or motion plateaus.
 
-## Why It Is Powerful
+## What It Is For
 
 Microscope observations are often limited by attention rather than by instrumentation. A low-cost board can keep a fixed optical setup under continuous observation, reject bad frames, increase sampling near change points, and preserve compact evidence for later human or LLM review.
 

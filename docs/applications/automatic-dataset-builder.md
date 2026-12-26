@@ -11,7 +11,7 @@ Every monitor can also build the dataset needed to improve future skills. The bo
 - Balanced examples across light, time, and weather.
 - Metadata: timestamp, metrics, skill output, task id.
 
-## Why It Is Powerful
+## What It Is For
 
 The best training data is local. A generic model rarely knows this exact vine, machine, room, or lab setup. The board can curate examples from its real environment and picoClaw can use the LLM to label, cluster, or design new skills.
 

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 464" role="img" aria-labelledby="t d">
+<title id="t">Learning a lamp by experiment</title>
+<desc id="d">Measured light against lamp power, with the prediction made before each later measurement.</desc>
+<defs><marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,4.5 L0,9 Z" fill="#2f7d55"/></marker></defs>
+<rect width="480" height="464" rx="10" fill="#f5f7f5"/>
+<text x="20" y="34" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="21" font-weight="650" fill="#17231c" text-anchor="start" >Learning a lamp in 10 experiments</text>
+<path d="M56,358.0 h400" stroke="#d4ddd7"/>
+<text x="46" y="364" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="end" >0</text>
+<path d="M56,268.0 h400" stroke="#d4ddd7"/>
+<text x="46" y="274" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="end" >300</text>
+<path d="M56,178.0 h400" stroke="#d4ddd7"/>
+<text x="46" y="184" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="end" >600</text>
+<path d="M56,88.0 h400" stroke="#d4ddd7"/>
+<text x="46" y="94" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="end" >900</text>
+<text x="56" y="384" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="middle" >0</text>
+<text x="156" y="384" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="middle" >25</text>
+<text x="256" y="384" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="middle" >50</text>
+<text x="356" y="384" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="middle" >75</text>
+<text x="456" y="384" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="16" font-weight="400" fill="#5a6860" text-anchor="middle" >100</text>
+<path d="M56.0,357.0 L89.7,306.6 L114.9,275.0 L156.0,232.3 L219.3,185.6 L256.0,166.2 L318.7,139.2 L356.0,129.0 L456.0,110.2" fill="none" stroke="#2f7d55" stroke-width="2"/>
+<circle cx="56.0" cy="357.0" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="156.0" cy="232.3" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="356.0" cy="129.0" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="256.0" cy="166.2" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="456.0" cy="110.2" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="114.9" cy="283.6" r="7" fill="none" stroke="#a66d11" stroke-width="2"/>
+<circle cx="114.9" cy="275.0" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="219.3" cy="190.5" r="7" fill="none" stroke="#a66d11" stroke-width="2"/>
+<circle cx="219.3" cy="185.6" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="89.7" cy="310.1" r="7" fill="none" stroke="#a66d11" stroke-width="2"/>
+<circle cx="89.7" cy="306.6" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="318.7" cy="142.9" r="7" fill="none" stroke="#a66d11" stroke-width="2"/>
+<circle cx="318.7" cy="139.2" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<circle cx="356.0" cy="129.4" r="4.5" fill="#2f7d55" stroke="#f5f7f5" stroke-width="1"/>
+<text x="256" y="412" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="400" fill="#5a6860" text-anchor="middle" >Lamp power, %</text>
+<text x="46" y="72" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="400" fill="#5a6860" text-anchor="start" >Light, lux</text>
+<circle cx="211" cy="290" r="4.5" fill="#2f7d55"/>
+<text x="227" y="296" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="400" fill="#17231c" text-anchor="start" >measured in an experiment</text>
+<circle cx="211" cy="318" r="7" fill="none" stroke="#a66d11" stroke-width="2"/>
+<text x="227" y="324" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="17" font-weight="400" fill="#17231c" text-anchor="start" >predicted before measuring</text>
+<text x="20" y="446" font-family="Inter, system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" font-weight="400" fill="#5a6860" text-anchor="start" >Plotted from a run on the simulated bench.</text>
+</svg>

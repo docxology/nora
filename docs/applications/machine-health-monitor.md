@@ -12,7 +12,7 @@ Camera plus microphone can monitor machines surprisingly well: status lights, ga
 - Unusual vibration, scraping, clicks, or impacts.
 - New warning text or visual state changes.
 
-## Why It Is Powerful
+## What It Is For
 
 The board learns "normal" for one specific machine in one specific place. That local baseline is more useful than a generic model. picoClaw only wakes when the machine deviates.
 

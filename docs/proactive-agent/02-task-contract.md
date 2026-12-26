@@ -1,17 +1,15 @@
 ---
-title: Turn a Question into a Repeatable Experiment
-summary: Describe an observation once, then let Nora repeat it with known limits and a readable notebook.
+title: Describe an Experiment
+summary: Write the steps, the expected results and the schedule once. Nora repeats them and keeps the record.
 order: 2
 eyebrow: Chapter 2
 ---
 
-# Turn a Question into a Repeatable Experiment
+# Describe an Experiment
 
-A task turns "observe this subject" into a method another person can inspect
-and rerun. It states the operation, required result, time limit, recovery from
-temporary failure, and where the evidence should be kept.
+An experiment is a YAML file that another person can read and run again.
 
-## Describe one observation
+## One measurement
 
 ```yaml
 - id: tutorial_system_snapshot
@@ -31,28 +29,20 @@ temporary failure, and where the evidence should be kept.
       on_fail: block
 ```
 
-This is more than a command wrapper. It states what operation is allowed, how
-long it may run, what output must be present, what is retained, and what failure
-means.
-
-## What each field gives you
-
-| Field | Role |
+| Field | Meaning |
 |---|---|
-| `action` | Native action such as `call_skill`, `capture_image`, or another registered executor path |
-| `parameters` | Typed or structured inputs for the action |
-| `expect` | Output checks that must pass for the step to pass |
-| `timeout` | Maximum duration for one attempt |
-| `max_retries` | Bounded recovery from transient failure |
-| `on_fail` | Continue or block the remaining chain |
-| `save_as` | Stable alias for use by later steps |
-| `repeat` | Local interval, duration/iteration bound, journal, and failure behavior |
+| `action` | what to do, such as `call_skill` or `capture_image` |
+| `parameters` | the inputs |
+| `expect` | what the result must look like for the step to pass |
+| `timeout` | the longest one attempt may take, in seconds |
+| `max_retries` | how often to try again |
+| `on_fail` | `continue`, or `block` the steps that follow |
+| `save_as` | a name for the result |
+| `repeat` | how often and how long to repeat |
 
-Later steps can reference earlier outputs with `${step_id.field}` or
-`${save_as.field}`. This keeps data flow inside the task instead of copying
-intermediate values through chat.
+A later step can use an earlier result as `${system.ram_total_mb}`.
 
-## Leave it observing
+## Repeat it
 
 ```yaml
 repeat:
@@ -62,31 +52,17 @@ repeat:
   continue_on_fail: true
 ```
 
-The example records one day of five-minute observations. Each iteration writes
-a compact JSON object to the declared journal. A later summary skill can reduce
-the series to extrema, trends, failures, and representative artifacts.
+This records one day, every five minutes. Each repetition adds one line to the
+journal, and the [research engine](06-research-and-adaptation.md) reads the
+same journal.
 
-This is the cost-control mechanism: one task can collect hundreds of samples
-without hundreds of LLM calls.
+## The record of a run
 
-## Return to a scientific notebook
+Each run is saved with its name, its measurements before and after, how many
+steps passed, how long it took, and the result.
 
-After a task, nano-os-agent records an `ExperimentEntry` with:
+## Files that wait
 
-- task identity and optional hypothesis reference;
-- metrics before and after execution;
-- steps run and steps passed;
-- duration and timestamp;
-- a verdict and compact summary.
+An experiment with `status: template` waits. Change it to `pending` to start it.
 
-Task state and experiment evidence are different. State answers *what the
-executor is doing now*. The journal answers *what was attempted and what
-happened*.
-
-## Keep examples inactive until they are ready
-
-Long-running examples should remain `status: template`. This makes them
-discoverable without launching them automatically. An operator or PicoClaw
-creates a deliberate pending copy when the experiment is ready to run.
-
-Next: [teach Nora a reusable instrument capability](03-skill-lifecycle.md).
+Next: [learn equipment](03-skill-lifecycle.md).

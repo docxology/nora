@@ -13,7 +13,7 @@ break `/api/pico/info` and `/ready`.
 Current validated boards (2026-08-01):
 
 ```text
-boards: 192.168.36.102 (La Granada), 192.168.36.151 (Avgvstvs Forum)
+boards: two field boards on the local network
 launcher: /opt/picoclaw/picoclaw-launcher
 gateway: /opt/picoclaw/picoclaw
 gateway version label: vineyard-guard-proactive-field-20260801.2
@@ -283,9 +283,9 @@ Install the launcher:
 ```sh
 scp -i /private/tmp/picoclaw_board_ed25519 \
   /private/tmp/picoclaw-launcher-riscv64 \
-  root@192.168.36.102:/tmp/picoclaw-launcher-riscv64
+  root@BOARD_IP:/tmp/picoclaw-launcher-riscv64
 
-ssh -i /private/tmp/picoclaw_board_ed25519 root@192.168.36.102 '
+ssh -i /private/tmp/picoclaw_board_ed25519 root@BOARD_IP '
 set -e
 TS=$(date +%Y%m%d_%H%M%S)
 /etc/init.d/S98picoclaw_launcher stop 2>/dev/null || true
@@ -301,9 +301,9 @@ Install the gateway:
 ```sh
 scp -i /private/tmp/picoclaw_board_ed25519 \
   /private/tmp/picoclaw-gateway-riscv64 \
-  root@192.168.36.102:/tmp/picoclaw-gateway-riscv64
+  root@BOARD_IP:/tmp/picoclaw-gateway-riscv64
 
-ssh -i /private/tmp/picoclaw_board_ed25519 root@192.168.36.102 '
+ssh -i /private/tmp/picoclaw_board_ed25519 root@BOARD_IP '
 set -e
 TS=$(date +%Y%m%d_%H%M%S)
 /etc/init.d/S97picoclaw_gateway stop 2>/dev/null || true
@@ -321,9 +321,9 @@ using `/task-runner`:
 ```sh
 scp -i /private/tmp/picoclaw_board_ed25519 \
   /private/tmp/nano-os-agent-riscv64 \
-  root@192.168.36.102:/tmp/nano-os-agent-riscv64
+  root@BOARD_IP:/tmp/nano-os-agent-riscv64
 
-ssh -i /private/tmp/picoclaw_board_ed25519 root@192.168.36.102 '
+ssh -i /private/tmp/picoclaw_board_ed25519 root@BOARD_IP '
 set -e
 TS=$(date +%Y%m%d_%H%M%S)
 cp /root/nano-os-agent/nano-os-agent /root/nano-os-agent/nano-os-agent.bak.$TS 2>/dev/null || true
@@ -592,7 +592,7 @@ True
 The canonical browser route is:
 
 ```text
-http://192.168.36.102:18800/nano-os-agent
+http://BOARD_IP:18800/nano-os-agent
 ```
 
 The page should render `.md` artifacts in the preview panel. The `Raw` button is

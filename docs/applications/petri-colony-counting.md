@@ -13,7 +13,7 @@ Petri dish monitoring turns the board into a small microbiology imaging station.
 - Growth inhibition zones around antimicrobial disks or treatments.
 - Divergence between treatment and control plates.
 
-## Why It Is Powerful
+## What It Is For
 
 Microbiology often needs repeated consistent imaging. The board can keep the camera fixed, capture at intervals, segment colonies, and wake picoClaw only when a plate diverges from control or crosses a contamination threshold.
 

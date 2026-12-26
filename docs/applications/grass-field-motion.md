@@ -11,7 +11,7 @@ Grass is a visible sensor. Its color, motion, texture, and response to light can
 - Shade timing and daily light profile.
 - Texture change after watering or rain.
 
-## Why It Is Powerful
+## What It Is For
 
 The board can infer environmental state without specialized sensors. A cheap camera plus repeated local analysis becomes a field instrument. picoClaw sees a trend summary, not a pile of frames.
 

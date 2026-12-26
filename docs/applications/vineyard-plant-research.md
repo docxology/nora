@@ -15,7 +15,7 @@ The board becomes a low-cost plant science station when it watches the same targ
 - Confirmed phenology, berry weight, Brix, titratable acidity, pH, crop load,
   harvest, and field operations when those measurements are available.
 
-## Why It Is Powerful
+## What It Is For
 
 A human does not need to check the vine every hour. The board can collect consistent evidence under the same camera angle, then summarize the growth curve. picoClaw can use the LLM for higher-level questions: "Is this stress?", "Should I watch more often?", "What skill should I learn next?"
 

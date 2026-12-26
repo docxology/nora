@@ -1,6 +1,7 @@
 # Completing the Autonomous Research Loop
 
-Development plan, 9 September 2026. The items below describe proposed changes.
+Development plan of 9 September 2026, updated 26 December 2026. Item 4 is done,
+and equipment learning was added. The other items describe proposed changes.
 
 Nora already executes experiments, discovers numeric channels, generates
 candidate questions and runs bounded analyses. The next step is to make a
@@ -99,23 +100,13 @@ calculation outputs. Collecting URLs completes the retrieval stage.
 
 ## 4. Test Discoveries on New Observations
 
-The current `default_measurement_spec` reruns the original `question_id`.
-Although its task is named a prospective check, its parameters contain no
-discovery cutoff or separate evaluation window.
+Done, in [`experiments.py`](../skills/research_agent/experiments.py). A
+discovered relationship opens a confirmation with the two signals, the delay,
+the direction, the number of new pairs and the time of discovery fixed. Only
+later observations count, the test is decided once, and a relationship that
+fails is withdrawn.
 
-Freeze a discovery record containing its time boundary, selected variables,
-lag, transformation and evaluation criterion. Evaluate the resulting
-candidate against observations acquired after that boundary. Keep the
-discovery and evaluation datasets distinct, including any lagged labels or
-overlapping observation windows.
-
-Use repeated confirmations to rank candidates for later prediction. Run
-further tests when evidence changes; preserve negative results and the reason
-a candidate was retired.
-
-**Completion test:** changing the original discovery data leaves the frozen
-evaluation sample unchanged. A candidate that fits historical data but fails
-on later observations remains an unsuccessful candidate.
+Next: use repeated confirmations to rank relationships for prediction.
 
 ## 5. Publish Findings as Well as Questions
 
@@ -161,9 +152,18 @@ identities and evaluation periods attached to their scores.
 scientifically unsuccessful experiment. A model candidate replaces the active
 version after meeting the declared evaluation criteria.
 
+## 7. Learn Equipment
+
+Done, in [`learn_equipment`](../skills/learn_equipment/SKILL.md): reading an
+instrument, controlling one setting, saving both as skills. Tested with
+simulated devices.
+
+Next: a first series on real instruments, more I2C parts, controls with two
+settings, and learning a control again when its response has drifted.
+
 ## Implementation Order
 
-1. Correct prospective evaluation and application model selection.
+1. Correct application model selection.
 2. Introduce persistent study stages and automatic read-only follow-ups.
 3. Connect missing-input tasks to existing acquisition skills.
 4. Add completed-result publication using the current delivery system.

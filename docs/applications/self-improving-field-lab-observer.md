@@ -12,7 +12,7 @@ This is the unifying application: the board observes a place long enough to beco
 - Validates and promotes skills that work.
 - Updates future monitors with sharper measurements.
 
-## Why It Is Powerful
+## What It Is For
 
 The board starts generic but becomes local. It learns this vine, this field, this machine, this lab bench. The intelligence is not only in the LLM; it is in the growing set of validated skills and journals tied to the physical environment.
 

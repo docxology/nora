@@ -12,7 +12,7 @@ The board can sit quietly, collect low-rate context, and wake higher-level reaso
 - Camera, TPU, or audio driver warnings.
 - Human, animal, or machine movement.
 
-## Why It Is Powerful
+## What It Is For
 
 Most of the day is boring. The board should not spend tokens describing boring. It should keep compact local context and send picoClaw an evidence pack when an event matters.
 

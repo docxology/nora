@@ -15,7 +15,7 @@ nano-os-agent can run small physical experiments where the LLM designs the proto
 - LED/UV exposure response, phototropism, and circadian plant movement.
 - Temperature-dependent rate changes when paired with sysfs/I2C sensors.
 
-## Why It Is Powerful
+## What It Is For
 
 Lab work often needs regular observation, patience, and strict timing. The board can execute the protocol locally and keep structured data. picoClaw can redesign the next experiment from evidence instead of watching the current one.
 
