@@ -16,7 +16,7 @@ class ResearchDocumentationTest(unittest.TestCase):
     def test_readme_names_the_board_and_a_first_run(self):
         readme = (ROOT / "README.md").read_text()
         self.assertIn('src="assets/readme/licheerv-nano.jpg"', readme)
-        self.assertIn("LicheeRV Nano (SG2002, 256 MB of memory)", readme)
+        self.assertIn("**LicheeRV Nano (SG2002, 256 MB RAM)**", readme)
         self.assertIn("python3 examples/virtual_bench.py", readme)
         self.assertTrue((ROOT / "examples/virtual_bench.py").is_file())
 
@@ -37,7 +37,7 @@ class ResearchDocumentationTest(unittest.TestCase):
                     self.assertIsNotNone(root.find("{http://www.w3.org/2000/svg}title"))
 
     def test_guide_example_runs_without_an_application(self):
-        guide = (ROOT / "docs/proactive-agent/06-research-and-adaptation.md").read_text()
+        guide = (ROOT / "docs/proactive-agent/index.md").read_text()
         sample = re.search(r"python3 - <<'PY'\n(.*?)\nPY", guide, re.S).group(1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

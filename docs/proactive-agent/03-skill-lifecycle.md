@@ -1,16 +1,23 @@
 ---
-title: Learn Equipment
+title: Teach Nora a New Instrument
 summary: Nora runs a series of experiments on a device until it can use it, and saves the skill.
 order: 3
 eyebrow: Chapter 3
 ---
 
-# Learn Equipment
+# Teach Nora a New Instrument
 
 <picture>
   <source media="(max-width: 600px)" srcset="../../assets/readme/learning-mobile.svg">
   <img src="../../assets/readme/learning.svg" alt="Light against lamp power: each later measurement was predicted first, and the predictions lie close to the measurements">
 </picture>
+
+The figure shows a simulated lamp. Each green dot is one experiment: Nora set
+the power and measured the light. An open circle is what Nora expected before
+it measured. When the predictions are right, the skill is saved.
+
+An instrument that only measures is learned in a similar way: Nora tries ways
+to read it, and keeps the one that gives complete and possible readings.
 
 ## See what is connected
 
@@ -104,4 +111,4 @@ The learning has been tested with simulated instruments: driver files, serial
 instruments, I2C sensors, tables and controls. Watch the first series when you
 connect real equipment.
 
-Next: [records and their sources](04-evidence-release.md).
+Next: [keep records with their sources](04-evidence-release.md).

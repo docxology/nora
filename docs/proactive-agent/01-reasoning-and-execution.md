@@ -1,49 +1,76 @@
 ---
 title: The Parts of Nora
-summary: One program runs the experiments, one studies the results, and a chat assistant helps to plan.
+summary: Combine open-ended scientific reasoning with a physical system that can keep measuring reliably on its own.
 order: 1
 eyebrow: Chapter 1
 ---
 
 # The Parts of Nora
 
-| Part | What it does | Needs a language model |
-|---|---|---|
-| **nano-os-agent** | runs experiments, repeats failed steps within limits, records results | no |
-| **Skills** | read an instrument, set a control, analyse a file | no |
-| **Research engine** | finds questions in the records and tests them | no |
-| **PicoClaw** | chat, planning, explanations, writing readers for new devices | yes |
-| **Application** | names the subjects of a field and speaks to its people | as it chooses |
+A language model can help choose a measurement, find the skill for a request, or
+explain why a step failed. The measurements themselves run without it: a camera
+captures on time when the network is down, and a study of a week needs no open
+chat.
 
-Experiments continue when the network or the chat is off. A week of
-measurements runs from a file on the board.
-
-```mermaid
-flowchart LR
-    P["Person or PicoClaw"] --> T["Experiment file"]
-    T --> N["nano-os-agent"]
-    N --> S["Skills"]
-    S --> J["Journals"]
-    J --> R["Research engine"]
-    R --> B["Notebook"]
-    B --> P
+```text
+scientific question -> repeatable task -> physical observation -> evidence
 ```
 
-## From a request to a measurement
+## A system that can keep working
 
-1. PicoClaw looks at the installed skills and the experiments that are running.
-2. If a skill fits, it uses the skill.
-3. If none fits, Nora [learns the equipment](03-skill-lifecycle.md) first.
-4. The answer is given from the recorded result.
+| Part | What it does | Left to the others |
+|---|---|---|
+| PicoClaw | Intent interpretation, capability selection, explanation, and chat/Telegram interaction | Continuous hardware loops or unverified board facts |
+| nano-os-agent | Task execution, retries, timeouts, expectations, metrics, journals, and MCP tools | Open-ended scientific interpretation |
+| Research engine | Bounded analyses over recorded evidence, and the verdict each one supports | Domain meaning, message delivery, or any action |
+| Application adapter | Domain observations, proposal rules, and confirmed domain events | Universal hardware control or unrestricted action |
 
-## Why everything goes through skills
-
-A camera, a neural processor or an I2C sensor on a small board needs the right
-start-up, a time limit and a memory limit. A skill holds these in one place, so
-every experiment uses the device in the same way and leaves the same record.
+The research engine works with statistics, within a limit of time and memory,
+and needs no language model.
 
 The rules for each part are in
 [AGENTS.md](https://github.com/vbaulin/nora/blob/main/AGENTS.md) and
 [HARDWARE_BOUNDARY.md](https://github.com/vbaulin/nora/blob/main/HARDWARE_BOUNDARY.md).
 
-Next: [describe an experiment](02-task-contract.md).
+## Start from what the instrument can already do
+
+Before answering a board question, PicoClaw should inspect registered skills,
+current nano-os-agent tasks, and existing artifacts. A current structured
+result comes before the chat history. If no skill exists, Nora
+[learns the equipment](03-skill-lifecycle.md), or PicoClaw drafts a skill that
+is tested before use.
+
+```mermaid
+flowchart TD
+    U["User or scheduled intent"] --> L["List skills and current tasks"]
+    L --> F{"Matching capability exists?"}
+    F -->|yes| C["Call skill, MCP tool, or task"]
+    F -->|no| D["Create bounded draft"]
+    D --> V["Validate and experiment"]
+    V --> C
+    C --> E["Read structured result and artifacts"]
+    E --> A["Explain only released evidence"]
+```
+
+## Why named capabilities matter
+
+A skill holds the controls that a small board needs. Camera initialization, NPU memory, I2C writes, and
+repeated monitors require retries, memory limits, evidence capture, and a clear
+owner.
+
+Use this order:
+
+1. An existing MCP tool for an immediate one-shot operation.
+2. A task YAML for an experiment, repeated measurement, or monitor.
+3. A registered skill for a reusable board capability.
+4. A draft skill followed by validation and promotion.
+
+After an error, the failure is recorded and the skill is corrected, so the next
+attempt is recorded too.
+
+## Why it can work between visits
+
+nano-os-agent measures and records while PicoClaw is offline. A summary or an
+unusual result can later start a conversation.
+
+Next: [encode that deterministic work as a task](02-task-contract.md).
