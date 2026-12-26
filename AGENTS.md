@@ -496,7 +496,9 @@ Runtime preference:
 - **Compiled Go helper binaries** for CPU analysis, summaries, validation, and local state.
 - **Python** for Maix SDK access or fast draft skills that picoClaw later rewrites and promotes.
 
-New learned skills should be created in draft space first, then validated with `validate_skill` and promoted with `promote_skill`.
+To use a new instrument or control, call `learn_equipment`: `find` lists what is connected, `learn` runs experiments until an instrument can be read and saves the skill, `control` does the same for a setting. Ask the person for the safe range of a control; never invent it. For a device under `needs_a_reader`, write a draft reader from its manual and pass `candidate_path`.
+For what the board has found, read `research_agent` with `mode=notebook`.
+Other new skills are created in draft space first, then validated with `validate_skill` and promoted with `promote_skill`.
 
 ## Automatic Monitoring Tasks
 

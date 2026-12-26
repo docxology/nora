@@ -1311,7 +1311,12 @@ class MeasurementDraftTest(ResearchTestCase):
             drafts_dir=str(self.root / "drafts"),
         )
         content = Path(stored["drafted_task"]["path"]).read_text(encoding="utf-8")
-        self.assertIn(f"question_id: {finding['question_id']}", content)
+        # The draft runs the frozen test on later observations. Running the
+        # original question again would test it on the data that suggested it.
+        confirmation = connection.execute(
+            "SELECT id FROM questions WHERE origin=?", (f"confirm:{finding['question_id']}",)
+        ).fetchone()
+        self.assertIn(f"question_id: {confirmation['id']}", content)
         self.assertIn("interval_sec: 604800", content)
         self.assertIn("max_iterations: 8", content)
 

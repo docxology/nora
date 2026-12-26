@@ -80,31 +80,18 @@ returns:
 ---
 # Research Agent
 
-Turn idle board time into research. The board raises questions from the
-evidence it already produced, tests them with bounded deterministic analyses,
-keeps the conclusion, and hands back only the findings that would change a
-decision. It never sends a message and never acts.
-
-This skill is domain-neutral. It knows about questions, analyses, findings,
-verdicts and watches. Vineyards, cameras, microphones and soil probes arrive as
-packs.
-
-## Why this exists
-
-A 1 W board spends almost all of its day waiting for the next sample. That idle
-time is enough to answer questions about data already on disk. The alternative
-is an agent that either stays silent until a human asks, or interrupts on every
-raw threshold crossing. Neither is research.
-
-## The loop
+Finds questions in the records of the experiments, tests them, repeats each
+test on new observations and keeps the results in a notebook. It works for any
+field: subjects and standing questions come from packs. It sends no messages
+and moves no equipment.
 
 ```text
-signals and human feedback
-  -> questions (claim + analysis + parameters)
-  -> bounded analysis over local evidence
-  -> finding (method, sample, verdict, limitations, options)
-  -> concrete human decisions are separated from internal technical findings
-  -> the decision is recorded, and may arm a watch for next time
+records and human feedback
+  -> question (claim, analysis, parameters)
+  -> analysis of the stored records
+  -> finding (method, sample, verdict, limits, options)
+  -> the same test on observations recorded afterwards
+  -> notebook, and a question to a person when only a person can answer
 ```
 
 ## Modes
@@ -116,6 +103,9 @@ signals and human feedback
 - `scan`: raise questions from journals and feedback without investigating.
 - `catalog`: list inferred channel metadata, entity partitions and adaptive
   clock-window eligibility without returning measurement values.
+- `notebook`: the results as a page to read: confirmed on new observations,
+  being tested, did not hold, other findings, being studied. Use this to answer
+  "what have you found?".
 - `investigate`: run one question (`question_id`), one ad-hoc analysis
   (`analysis` + `params`), or the next few open questions.
 - `questions` / `findings` / `reportable`: read stored state. `reportable`
@@ -200,18 +190,20 @@ A gap describes the board's instruments, not the field, and adding a
 measurement makes a question testable rather than making its answer positive.
 The engine asks this of itself weekly, with no pack required.
 
-## Confirming a hypothesis drafts a study
+## Confirming a relationship on new observations
 
-A pattern found in the record that produced it has been described, not
-confirmed. The first option on a hypothesis is therefore `run_measurement_task`:
-"shall I test this properly?" Accepting it writes a bounded task that re-runs
-the same question weekly on data collected *after* the hypothesis was formed.
+When `timed_association` or `lagged_association` finds a relationship, the
+engine opens a `confirm_association` question by itself. It fixes the two
+signals, the delay, the direction and the number of new pairs. Only
+observations recorded after the discovery count, and the test is decided once.
 
-The draft is written to `task_drafts_dir` as `status: template`, which the
-executor does not run. Promotion to `pending` is a human act. The skill name is
-validated as an identifier and the repeat interval and iteration count are
-clamped before anything reaches disk. The board proposes an experiment; it never
-starts one.
+- It holds: the confirmation is `resolved_local` and the notebook lists it.
+- It does not hold: the original findings become `refuted`, the question is
+  closed and the pair is not proposed again.
+
+If the measurement has to be started for this, accepting
+`run_measurement_task` writes a task for the confirmation question to
+`task_drafts_dir` with `status: template`. A person sets it to `pending`.
 
 ## Drafting a model as a candidate skill
 
@@ -241,6 +233,8 @@ from such a skill alone.
 | `neighbour_reports` | Do nearby reporters see something this board's own indicator does not? |
 | `baseline_deviation` | Is the current period unlike the periods before it? |
 | `lagged_association` | Does one series move before another, by a fixed number of days? |
+| `timed_association` | Do two signals of one experiment move together, or one after the other, at the experiment's own sampling step? |
+| `confirm_association` | Does a relationship found earlier hold on observations recorded since? |
 | `coverage_gaps` | Which questions has the board framed that nothing here can measure? |
 | `relationship_forecast` | A confirmed relationship's driver ran high — what does it point at, and when? |
 | `period_comparison` | How does this month (or the season so far) compare with the previous month and the same days in earlier seasons? Is a pattern persisting? |
@@ -308,7 +302,7 @@ delivers a conclusion the board has overturned. A pack question closed only
 because one cycle did not declare it is reopened when it is declared again,
 unless a person refused it.
 
-## Forming a hypothesis nobody wrote down
+## Relationships nobody named
 
 The analyses above answer questions somebody registered. `lagged_association`
 is different: the board can propose a lead between two measured channels and
@@ -414,7 +408,7 @@ PACK = {
 raises on import is reported and skipped: one broken domain must not stop the
 board from researching the others.
 
-## Budget, and staying quiet
+## Budget
 
 One cycle is bounded by `max_questions`, `max_seconds`, `max_files` and
 `max_lines`. Defaults are sized so a cycle can run hourly on a 256 MB board

@@ -843,7 +843,8 @@ def default_measurement_spec(finding, question):
         "skill": "research_agent",
         "params": {
             "mode": "investigate",
-            "question_id": int(question["id"]),
+            # The frozen test on later observations where there is one.
+            "question_id": int(question.get("confirmation_id") or question["id"]),
         },
         "interval_sec": 7 * 24 * 3600,
         "max_iterations": 8,
@@ -1019,6 +1020,11 @@ def draft_measurement_task(connection, finding, drafts_dir=None, spec=None):
             "SELECT * FROM questions WHERE id=?", (finding["question_id"],)
         ).fetchone()
         question = question_dict(row) if row else None
+        confirmation = connection.execute(
+            "SELECT id FROM questions WHERE origin=?", (f"confirm:{finding['question_id']}",)
+        ).fetchone()
+        if question and confirmation:
+            question["confirmation_id"] = confirmation["id"]
     spec = spec or (question or {}).get("params", {}).get("measurement_task") \
         or default_measurement_spec(finding, question)
     if not spec:
@@ -1441,6 +1447,16 @@ def run_question(connection, question, registry, context):
     if record["verdict"] in {VERDICT_NOT_MATERIAL, VERDICT_RESOLVED} and not recurring:
         mark_question(connection, question["id"], status=QUESTION_ANSWERED)
     record["watches"] = trigger_watches(connection, record)
+    # A discovered relationship is tested on later observations without being
+    # asked: it is only reading and arithmetic on data the board collects anyway.
+    import experiments  # imported here because it builds on this module
+    experiments.settle_original(connection, question, record)
+    confirmation = experiments.open_confirmation(connection, question, record, context.get("now"))
+    if confirmation:
+        record["confirmation_question"] = {
+            "id": confirmation["id"], "claim": confirmation["claim"],
+            "required_pairs": confirmation["params"]["required_pairs"],
+        }
     return record
 
 

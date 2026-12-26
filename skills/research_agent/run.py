@@ -19,6 +19,7 @@ if _SKILL_DIR not in sys.path:
 
 import analyses  # noqa: E402
 import engine  # noqa: E402
+import experiments  # noqa: E402  (also registers its analyses and its scanner)
 
 DEFAULT_STATE_DIR = "/root/.picoclaw/workspace/research"
 DEFAULT_JOURNAL_DIRS = ("/tmp/monitors",)
@@ -243,7 +244,7 @@ def evidence_paths(packs, context, limits):
     ]
     paths.extend(
         str(Path(_SKILL_DIR) / name)
-        for name in ("engine.py", "analyses.py", "comparisons.py")
+        for name in ("engine.py", "analyses.py", "comparisons.py", "experiments.py")
     )
     for pack in packs:
         if pack.get("path"):
@@ -615,6 +616,8 @@ def main():
                 "status": "success", "mode": mode,
                 "results": engine.study_results(connection, params.get("subject")),
             }
+        elif mode == "notebook":
+            result = {"status": "success", "mode": mode, "text": experiments.notebook(connection)}
         elif mode == "record_decision":
             result = mode_decision(connection, params)
         elif mode == "arm_watch":

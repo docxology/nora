@@ -338,7 +338,7 @@ treatments before it. Nobody volunteers those dates, so the board asks.
 - Kind `first_symptom_question`, for downy mildew: "have you seen the first
   oil spots this season?", with four example answers.
 - One message for the whole board, however many fields it has. It names the
-  fields still open: `La Granada (N1–N5)`, later `La Granada (N1, N3–N5)`.
+  fields still open: `Vinya Nord (N1–N5)`, later `Vinya Nord (N1, N3–N5)`.
 - Every Monday inside the growing season of the field repository's
   `season_gate`. A board that was off on Monday asks on the first day it runs
   again, up to Thursday. A season that opens in the middle of a week is not a

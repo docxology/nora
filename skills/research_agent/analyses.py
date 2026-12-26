@@ -1953,8 +1953,20 @@ if hasattr(comparisons, "ANALYSES"):
 # Scanning: turning signals and feedback into questions
 # ---------------------------------------------------------------------------
 
+def is_counter(values):
+    """A row number or iteration index: whole numbers that go up by one."""
+    if len(values) < 3 or any(value != int(value) for value in values):
+        return False
+    steps = [later - earlier for earlier, later in zip(values, values[1:])]
+    return sum(1 for step in steps if step == 1) >= 0.9 * len(steps)
+
+
 def numeric_keys(records, limit=8):
-    """Numeric leaf keys that appear in most records, cheapest first."""
+    """Measured numeric keys that appear in most records, most frequent first.
+
+    The executor numbers the rows it writes. A row number is not a
+    measurement, and a question about it would be a question about the clock.
+    """
     counts = {}
     for record in records:
         for key, value in record.items():
@@ -1973,7 +1985,15 @@ def numeric_keys(records, limit=8):
         (key for key, count in counts.items() if count >= threshold),
         key=lambda key: (-counts[key], key),
     )
-    return ranked[:limit]
+    measured = []
+    for key in ranked:
+        values = [as_number for as_number in (pluck(record, key) for record in records)
+                  if isinstance(as_number, (int, float)) and math.isfinite(as_number)]
+        if not is_counter(values):
+            measured.append(key)
+        if len(measured) >= limit:
+            break
+    return measured
 
 
 def journal_paths(directories, limit=12):
@@ -2017,7 +2037,9 @@ def scan_journals(connection, context, limits=None):
             ]
             typical = median(intervals) if intervals else 0.0
             now = context.get("now") or engine.utcnow()
-            if typical > 0 and (now - moments[-1]).total_seconds() > typical * GAP_INTERVAL_MULTIPLE:
+            # A fast instrument may pause for some seconds between two cycles.
+            quiet_after = max(60.0, typical * GAP_INTERVAL_MULTIPLE)
+            if typical > 0 and (now - moments[-1]).total_seconds() > quiet_after:
                 raised.append(engine.open_question(
                     connection, subject,
                     f"{path.name} stopped reporting at its usual interval",
@@ -2089,7 +2111,9 @@ def journal_series(context, limits):
     series = []
     for path in journal_paths(context.get("journal_dirs"), int(limits.get("max_files") or 12)):
         records = read_journal(path, max_lines=int(limits.get("max_lines") or 400))
-        if len(records) < MIN_ASSOCIATION_PAIRS:
+        days = {moment.date() for moment in map(record_moment, records) if moment}
+        if len(days) < MIN_ASSOCIATION_PAIRS:
+            # Shorter records are compared step by step (see experiments.py).
             continue
         for key in numeric_keys(records, limit=4):
             values = [value for _, value in numeric_series(records, key)]
