@@ -16,8 +16,9 @@ PY
 
 case "$CH" in
     ''|*[!0-9]*) fail "channel must be a non-negative integer" ;;
+    0|[1-9]|[1-9][0-9]) ;;
+    *) fail "channel is out of range" ;;
 esac
-[ "${#CH}" -le 3 ] || fail "channel is out of range"
 [ "$CH" -le 63 ] || fail "channel is out of range"
 
 PATH_FOUND=""
@@ -53,7 +54,9 @@ if [ -z "$PATH_FOUND" ]; then
 fi
 
 exec python3 - "$CH" "$PATH_FOUND" <<'PY'
+import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -62,7 +65,13 @@ channel, path = sys.argv[1], sys.argv[2]
 try:
     if os.path.basename(path) == "cv_saradc" or "cvi-saradc" in path:
         fd = os.open(path, os.O_RDWR)
-        with os.fdopen(fd, "r+b", buffering=0) as handle:
+        try:
+            handle = os.fdopen(fd, "r+b", buffering=0)
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             handle.write((channel + "\n").encode())
             time.sleep(0.025)
             handle.seek(0)
@@ -81,19 +90,22 @@ try:
             raw_value = float(raw)
         except ValueError:
             raw_value = raw
+        else:
+            if not math.isfinite(raw_value):
+                raise ValueError("ADC reading is not finite")
     print(json.dumps({
         "channel": int(channel),
         "raw_value": raw_value,
         "path": path,
         "protocol": protocol,
         "status": "success",
-    }))
+    }, allow_nan=False))
 except Exception as exc:
     print(json.dumps({
         "error": f"failed to read ADC: {exc}",
         "status": "failed",
         "channel": channel,
         "path": path,
-    }))
+    }, allow_nan=False))
     sys.exit(1)
 PY

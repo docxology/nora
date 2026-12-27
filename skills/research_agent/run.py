@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 _SKILL_DIR = str(Path(__file__).resolve().parent)
@@ -101,20 +102,82 @@ def trusted_pack_roots():
     return resolved
 
 
-def within_roots(path, roots):
-    """Canonical path inside one of ``roots``; symlinks are resolved first."""
-    candidate = Path(path)
-    if candidate.is_symlink():
+def _configured_output_roots():
+    roots = []
+    for raw in (engine.DEFAULT_DRAFTS_DIR, DEFAULT_STATE_DIR, "/opt/nora/state"):
+        if raw:
+            roots.append(Path(raw).resolve(strict=False))
+    for variable in ("NORA_STATE_DIR", "SKILL_STATE_DIR"):
+        for item in as_list(os.environ.get(variable), ()):
+            try:
+                roots.append(Path(item).resolve(strict=False))
+            except OSError:
+                continue
+    unique = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def _safe_state_dir(raw):
+    text = str(raw or "").strip()
+    if not text or "\x00" in text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute() or ".." in candidate.parts or candidate.is_symlink():
         return None
     try:
         resolved = candidate.resolve(strict=False)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
-    for root in roots:
+    unsafe = {
+        Path("/"), Path("/tmp"), Path("/var/tmp"), Path("/root"), Path("/opt"),
+        Path("/opt/nora"), Path("/etc"), Path("/usr"), Path("/var"), Path("/home"),
+        Path("/Users"),
+    }
+    if resolved in unsafe:
+        return None
+    allowed = _configured_output_roots()
+    allowed.append(Path("/tmp").resolve(strict=False))
+    try:
+        allowed.append(Path(tempfile.gettempdir()).resolve(strict=False))
+    except OSError:
+        pass
+    for root in allowed:
         try:
             resolved.relative_to(root)
             return resolved
         except ValueError:
+            continue
+    return None
+
+
+def within_roots(path, roots):
+    """Canonical path inside one of ``roots``; symlinks are resolved first.
+
+    Empty paths or empty roots are refused: an empty string resolves to the
+    current directory and would otherwise act as a wildcard root.
+    """
+    raw_path = str(path or "").strip()
+    if not raw_path or raw_path == ".":
+        return None
+    candidate = Path(raw_path)
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    for root in roots or []:
+        raw_root = str(root or "").strip()
+        if not raw_root or raw_root == ".":
+            continue
+        try:
+            resolved_root = Path(raw_root).resolve(strict=False)
+            resolved.relative_to(resolved_root)
+            return resolved
+        except (OSError, RuntimeError, ValueError):
             continue
     return None
 
@@ -165,9 +228,11 @@ def build_context(params, packs):
         # journal root, while the engine infers tables, temporal axes, numeric
         # channels and repeated entity partitions from the data itself.
         "catalog_sources": [],
-        "max_new_pairs": int(params.get("max_new_pairs") or 2),
+        "max_new_pairs": engine.as_int(params.get("max_new_pairs"), 2) or 2,
         "now": engine.utcnow(),
-        "limits": {"max_lines": int(params.get("max_lines") or 400)},
+        "limits": {
+            "max_lines": engine.as_int(params.get("max_lines"), 400) or 400,
+        },
         "params_in": {
             key: value for key, value in params.items()
             if key in {"repo_path", "state_dir", "subject"}
@@ -210,16 +275,19 @@ def collect_scanners(packs):
 
 def budget_from(params):
     budget = dict(engine.DEFAULT_BUDGET)
+    params = params or {}
     for key, caster in (
         ("max_questions", int), ("max_seconds", float), ("max_scan_seconds", float),
         ("max_files", int), ("max_lines", int),
         ("min_interval_seconds", float),
     ):
         if params.get(key) is not None:
-            try:
-                budget[key] = caster(params[key])
-            except (TypeError, ValueError):
-                pass
+            value = (
+                engine.as_int(params[key], budget[key]) if caster is int
+                else engine.as_float(params[key], budget[key])
+            )
+            if value is not None:
+                budget[key] = value
     return budget
 
 
@@ -267,7 +335,8 @@ def pack_questions(connection, packs, context):
                     connection,
                     item["subject"], item["claim"], item["analysis"],
                     item.get("params"), source=item.get("source", engine.SOURCE_PACK),
-                    origin=pack["name"], priority=int(item.get("priority", 50)),
+                    origin=pack["name"],
+                    priority=engine.as_int(item.get("priority"), 50) or 50,
                 )
                 if question.get("status") == engine.QUESTION_CLOSED and \
                         engine.reopen_retired_question(connection, question["id"]):
@@ -310,7 +379,10 @@ def evidence_paths(packs, context, limits):
     """Evidence and analysis contracts whose changes invalidate a quiet cycle."""
     paths = [
         str(path) for path in
-        analyses.journal_paths(context.get("journal_dirs"), int(limits.get("max_files") or 12))
+        analyses.journal_paths(
+            context.get("journal_dirs"),
+            engine.as_int(limits.get("max_files"), 12) or 12,
+        )
     ]
     paths.extend(
         str(Path(_SKILL_DIR) / name)
@@ -358,12 +430,12 @@ def mode_cycle(connection, params):
     # Zero is a meaningful value here ("recheck every cycle"), so it must not
     # be treated as "unset".
     raw_recheck = params.get("idle_recheck_seconds")
-    try:
-        idle_recheck = (
-            float(raw_recheck) if raw_recheck not in (None, "")
-            else float(engine.IDLE_RECHECK_SECONDS)
-        )
-    except (TypeError, ValueError):
+    idle_recheck = (
+        engine.as_float(raw_recheck, float(engine.IDLE_RECHECK_SECONDS))
+        if raw_recheck not in (None, "")
+        else float(engine.IDLE_RECHECK_SECONDS)
+    )
+    if idle_recheck is None:
         idle_recheck = float(engine.IDLE_RECHECK_SECONDS)
     declared = []
 
@@ -525,7 +597,7 @@ def mode_catalog(params):
             "entity_values": source.get("where_values") or [],
             "adaptive_clock_windows": bool(item.get("discover_time_windows")),
         })
-    result_limit = max(1, min(int(params.get("limit") or 300), 1000))
+    result_limit = max(1, min(engine.as_int(params.get("limit"), 300) or 300, 1000))
     return {
         "status": "success", "mode": "catalog",
         "count": len(compact), "series": compact[:result_limit],
@@ -539,8 +611,12 @@ def mode_investigate(connection, params):
     packs, registry, context = load_environment(params, errors)
     question_id = params.get("question_id")
     if question_id:
+        try:
+            question_number = int(question_id)
+        except (TypeError, ValueError, OverflowError):
+            return {"status": "error", "error": "question_id must be an integer"}
         row = connection.execute(
-            "SELECT * FROM questions WHERE id=?", (int(question_id),)
+            "SELECT * FROM questions WHERE id=?", (question_number,)
         ).fetchone()
         questions = [engine.question_dict(row)] if row else []
     elif params.get("analysis"):
@@ -549,11 +625,13 @@ def mode_investigate(connection, params):
             str(params.get("claim") or params["analysis"]),
             str(params["analysis"]),
             params.get("params") if isinstance(params.get("params"), dict) else {},
-            source=engine.SOURCE_OPERATOR, priority=int(params.get("priority") or 60),
+            source=engine.SOURCE_OPERATOR,
+            priority=engine.as_int(params.get("priority"), 60) or 60,
         )]
     else:
         questions = engine.due_questions(
-            connection, limit=int(params.get("max_questions") or 3),
+            connection,
+            limit=engine.as_int(params.get("max_questions"), 3) or 3,
         )
     if not questions:
         return {"status": "skipped", "reason": "no open question matched"}
@@ -584,26 +662,28 @@ def mode_decision(connection, params):
             "status": "error",
             "error": "finding_id and decision (accepted|rejected|deferred|corrected) are required",
         }
+    try:
+        finding_number = int(finding_id)
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "error", "error": "finding_id must be an integer"}
     drafts_dir = params.get("task_drafts_dir")
     if drafts_dir:
-        state = Path(params.get("state_dir") or DEFAULT_STATE_DIR).resolve(strict=False)
-        roots = [
-            state,
-            Path(engine.DEFAULT_DRAFTS_DIR).resolve(strict=False),
-            Path("/root/.picoclaw/workspace/research").resolve(strict=False),
-            Path("/opt/nora/state").resolve(strict=False),
-        ]
-        if within_roots(drafts_dir, roots) is None:
+        resolved_drafts = within_roots(drafts_dir, _configured_output_roots())
+        if resolved_drafts is None:
             return {
                 "status": "error",
                 "error": "task_drafts_dir is outside the trusted output roots",
             }
-    record = engine.record_decision(
-        connection, int(finding_id), decision,
-        option_id=params.get("option_id"), note=params.get("note"),
-        source=str(params.get("source") or "human"),
-        drafts_dir=drafts_dir,
-    )
+        drafts_dir = str(resolved_drafts)
+    try:
+        record = engine.record_decision(
+            connection, finding_number, decision,
+            option_id=params.get("option_id"), note=params.get("note"),
+            source=str(params.get("source") or "human"),
+            drafts_dir=drafts_dir,
+        )
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
     if not record:
         return {"status": "error", "error": "finding not found"}
     watch = None
@@ -612,7 +692,7 @@ def mode_decision(connection, params):
             connection, record["subject"], record["analysis"],
             question_id=record.get("question_id"),
             note=params.get("note"), armed_by=str(params.get("source") or "human"),
-            expires_days=int(params.get("watch_days") or 180),
+            expires_days=engine.as_int(params.get("watch_days"), 180) or 180,
         )
     return {
         "status": "success",
@@ -666,6 +746,14 @@ def main():
         params = read_params()
         mode = str(params.get("mode") or "cycle").strip().lower().replace("-", "_")
         state_dir = params.get("state_dir") or DEFAULT_STATE_DIR
+        safe_state_dir = _safe_state_dir(state_dir)
+        if safe_state_dir is None:
+            print(json.dumps({
+                "status": "error",
+                "error": "state_dir is outside the configured research state roots",
+            }))
+            return 1
+        state_dir = str(safe_state_dir)
         connection = engine.connect(state_dir)
         if mode == "cycle":
             result = mode_cycle(connection, params)
@@ -680,7 +768,7 @@ def main():
                 "status": "success", "mode": mode,
                 "questions": engine.list_questions(
                     connection, params.get("status"), params.get("subject"),
-                    int(params.get("limit") or 50),
+                    engine.as_int(params.get("limit"), 50) or 50,
                 ),
             }
         elif mode == "findings":
@@ -688,7 +776,7 @@ def main():
                 "status": "success", "mode": mode,
                 "findings": engine.list_findings(
                     connection, params.get("subject"), params.get("verdict"),
-                    int(params.get("limit") or 20),
+                    engine.as_int(params.get("limit"), 20) or 20,
                 ),
             }
         elif mode == "reportable":
@@ -696,7 +784,8 @@ def main():
                 "status": "success", "mode": mode,
                 "findings": [
                     engine.compact_finding(item) for item in engine.reportable_findings(
-                        connection, params.get("subject"), int(params.get("limit") or 20),
+                        connection, params.get("subject"),
+                        engine.as_int(params.get("limit"), 20) or 20,
                     )
                 ],
             }
@@ -721,7 +810,7 @@ def main():
                     str(params.get("analysis") or ""),
                     question_id=params.get("question_id"),
                     note=params.get("note"),
-                    expires_days=int(params.get("watch_days") or 180),
+                    expires_days=engine.as_int(params.get("watch_days"), 180) or 180,
                 ),
             }
         elif mode == "policy":

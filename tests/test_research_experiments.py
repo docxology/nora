@@ -148,6 +148,17 @@ class DailyConfirmationTest(ExperimentCase):
 
 
 class ScannerBoundTest(ExperimentCase):
+    def write_channels(self, rows):
+        (self.root / "j").mkdir(exist_ok=True)
+        with open(self.root / "j" / "bench.jsonl", "w") as handle:
+            for index, row in enumerate(rows):
+                record = {
+                    "timestamp": (START + dt.timedelta(minutes=5 * index)).isoformat(),
+                }
+                record.update(row)
+                handle.write(json.dumps(record) + "\n")
+        return START + dt.timedelta(minutes=5 * len(rows))
+
     def test_expired_deadline_stops_the_pair_scanner_without_writes(self):
         now = self.write(self.series(80))
         before = self.connection.total_changes
@@ -157,6 +168,36 @@ class ScannerBoundTest(ExperimentCase):
         )
         self.assertEqual(raised, [])
         self.assertEqual(self.connection.total_changes, before)
+
+    def test_non_finite_deadline_stops_the_pair_scanner_without_writes(self):
+        now = self.write(self.series(80))
+        before = self.connection.total_changes
+        for deadline in (float("nan"), float("inf")):
+            raised = experiments.scan_running_experiments(
+                self.connection, self.context(now),
+                {"max_lines": 5000, "deadline_monotonic": deadline},
+            )
+            self.assertEqual(raised, [])
+        self.assertEqual(self.connection.total_changes, before)
+
+    def test_known_timed_pairs_do_not_starve_a_new_pair(self):
+        rng = random.Random(11)
+        old_keys = ("a", "b", "c")
+        rows = [{key: rng.gauss(0, 1) for key in old_keys} for _ in range(80)]
+        now = self.write_channels(rows)
+        first = experiments.scan_running_experiments(
+            self.connection, self.context(now),
+            {"max_lines": 5000, "max_new_pairs": 50},
+        )
+        self.assertEqual(len(first), 3)
+        extended = [dict(row, d=rng.gauss(0, 1)) for row in rows]
+        now = self.write_channels(extended)
+        second = experiments.scan_running_experiments(
+            self.connection, self.context(now),
+            {"max_lines": 5000, "max_new_pairs": 1, "max_pair_checks": 1},
+        )
+        self.assertEqual(len(second), 1)
+        self.assertIn(".d", second[0]["origin"])
 
     def test_a_closed_timed_pair_is_not_rewritten_by_the_scanner(self):
         now = self.write(self.series(80))
@@ -241,6 +282,26 @@ class ConfirmationTest(ExperimentCase):
     def test_one_discovery_is_tested_once(self):
         original, finding, now = self.discover(self.series(80))
         self.assertIsNone(self.ask(original, now + dt.timedelta(hours=1)).get("confirmation_question"))
+
+    def test_non_finite_confirmation_parameters_are_refused(self):
+        source = {"kind": "inline", "records": []}
+        base = {
+            "found_at": START.isoformat(),
+            "driver": {"source": source, "key": "a"},
+            "response": {"source": source, "key": "b"},
+            "step_seconds": 300.0, "lag_steps": 1,
+            "expected_rho": 0.5, "required_pairs": 30,
+        }
+        cases = (
+            ("step_seconds", float("nan")), ("step_seconds", float("inf")),
+            ("step_seconds", 0), ("lag_steps", float("nan")),
+            ("expected_rho", float("inf")), ("required_pairs", float("nan")),
+            ("required_pairs", 0),
+        )
+        for field, value in cases:
+            with self.assertRaises(ValueError):
+                experiments.confirm_association({"params": {**base, field: value}})
+        self.assertIsInstance(experiments.required_pairs(float("nan")), int)
 
     def test_the_sample_is_large_enough_for_the_strength_that_was_found(self):
         self.assertGreater(experiments.required_pairs(0.4), experiments.required_pairs(0.8))

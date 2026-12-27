@@ -4,19 +4,41 @@
 
 set -e
 
+normalize_signed_int() {
+    value="$1"
+    sign=""
+    case "$value" in
+        -*) sign="-"; value="${value#-}" ;;
+    esac
+    case "$value" in
+        ''|*[!0123456789]*)
+            printf '0'
+            return 0
+            ;;
+    esac
+    while :; do
+        case "$value" in
+            0?*) value="${value#0}" ;;
+            *) break ;;
+        esac
+    done
+    [ -n "$value" ] || value=0
+    if [ "$value" = "0" ]; then
+        sign=""
+    fi
+    printf '%s%s' "$sign" "$value"
+}
+
 # CPU temperature (millidegrees → degrees)
-TEMP_RAW=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
-case "$TEMP_RAW" in
-    ''|*[!0-9-]*)
-        TEMP_RAW=0
-        ;;
-esac
+TEMP_RAW=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true)
+TEMP_RAW=$(printf '%s' "$TEMP_RAW" | tr -d ' \t\r\n')
+TEMP_RAW=$(normalize_signed_int "$TEMP_RAW")
 CPU_TEMP=$((TEMP_RAW / 1000))
 
 # Memory
 MEM_TOTAL=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null || true)
 case "$MEM_TOTAL" in
-    ''|*[!0-9]*)
+    ''|*[!0123456789]*)
         MEM_TOTAL=0
         ;;
 esac
@@ -25,15 +47,15 @@ if [ -z "$MEM_FREE" ]; then
     MEM_FREE=$(awk '/MemFree/{print int($2/1024)}' /proc/meminfo 2>/dev/null || true)
 fi
 case "$MEM_FREE" in
-    ''|*[!0-9]*)
+    ''|*[!0123456789]*)
         MEM_FREE=0
         ;;
 esac
 
 # Disk
-DISK_FREE=$(df -m / 2>/dev/null | awk 'NR==2{print $4}' || true)
+DISK_FREE=$(df -P -m / 2>/dev/null | awk 'NR==2{print $4}' || true)
 case "$DISK_FREE" in
-    ''|*[!0-9]*)
+    ''|*[!0123456789]*)
         DISK_FREE=0
         ;;
 esac
@@ -41,7 +63,7 @@ esac
 # Uptime
 UPTIME=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || true)
 case "$UPTIME" in
-    ''|*[!0-9]*)
+    ''|*[!0123456789]*)
         UPTIME=0
         ;;
 esac
@@ -52,7 +74,7 @@ KERNEL=$(uname -r 2>/dev/null || echo unknown)
 # Modules count
 MODULES=$(cat /proc/modules 2>/dev/null | wc -l | tr -d ' ' || true)
 case "$MODULES" in
-    ''|*[!0-9]*)
+    ''|*[!0123456789]*)
         MODULES=0
         ;;
 esac

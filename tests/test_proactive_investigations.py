@@ -519,10 +519,60 @@ class WetnessPersistenceAndRoutingRegressionTest(InvestigationTestCase):
     def test_negative_humides_answer_is_not_wet(self):
         for text in (
             "No, estan humides", "no estan humides", "Les fulles no estan humides",
-            "No, estan humedas", "mullat? no",
+            "No, estan humedas", "mullat? no", "ni humides", "mai humit",
+            "nunca humedo", "tampoc humides", "tampoco humedas",
+            "aren't wet", "isn't wet", "sense fulles humides",
         ):
             with self.subTest(text=text):
                 self.assertFalse(MODULE.leaf_wetness_reply(text))
+
+    def test_wetness_parser_forms_negation_scope_and_fail_closed(self):
+        for text in (
+            "humit", "humits", "humida", "humides", "húmedo", "humeda",
+            "humedos", "humedas", "wet, sense pluja", "humides sense pluja",
+            "sense pluja, humides", "sin lluvia, mojadas",
+            "wet, no doubt", "sense dubte estan humides", "sí", "yes",
+        ):
+            with self.subTest(wet=text):
+                self.assertTrue(MODULE.leaf_wetness_reply(text))
+        for text in ("dry", "sec", "seques", "seco", "secas", "les fulles estan seques", "no"):
+            with self.subTest(dry=text):
+                self.assertIs(MODULE.leaf_wetness_reply(text), False)
+        for text in (
+            "sec, no", "dry? no", "no estan seques", "not dry", "isn't dry",
+            "mullat i sec", "no estan humides i seques", "sec? no",
+            "humitat", "molta humedad",
+        ):
+            with self.subTest(ambiguous=text):
+                self.assertIsNone(MODULE.leaf_wetness_reply(text))
+
+    def test_wetness_observation_preserves_local_calendar_date(self):
+        self.write_black_rot_stub()
+        self.write_series(overrides={self.day(12): self.ambiguous()})
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        local = f"{self.day(12)}T00:30:00+02:00"
+        result = MODULE.mode_decision(connection, {
+            **self.params(),
+            "proposal_id": proposal["id"],
+            "decision": "accepted",
+            "option_id": "same_day_canopy_check",
+            "leaf_wet": True,
+            "note": "Sí, mullades",
+            "observed_at": local,
+        })
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["observed_at"], local)
+        comparisons = result["autonomous_follow_up"]["findings"][
+            "farmer_observation_comparisons"
+        ]
+        self.assertEqual(comparisons[0]["observed_at"], local)
+        self.assertTrue(comparisons[0]["model_row_available"])
+        self.assertEqual(comparisons[0]["max_humidity"], 93.0)
+        fact = connection.execute(
+            "SELECT value_json FROM facts WHERE predicate='leaf_wetness_observation'"
+        ).fetchone()
+        self.assertEqual(json.loads(fact["value_json"])["observed_at"], local)
 
     def test_missing_field_database_leaves_wetness_proposal_retryable(self):
         self.write_series(overrides={
@@ -833,7 +883,80 @@ class PeerAndCalibrationInvestigationTest(InvestigationTestCase):
         self.assertIn("pujar el llindar d'avís", calibration["message"])
         self.assertNotIn("sensor", calibration["message"].lower())
 
+    def calibration_alerts(self, connection, delivery_status="", count=5, start=30):
+        now = MODULE.utcnow()
+        for index in range(count):
+            sent = (now - dt.timedelta(days=start - index * 5)).isoformat()
+            connection.execute(
+                """
+                INSERT INTO proposals(
+                    field_id, kind, target, priority, title, message, rationale,
+                    evidence_json, confidence, requires_confirmation, status,
+                    dedupe_key, cooldown_until, notified_at, delivery_status,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    "field_1", "field_check", "farmer", 90, "alert", "alert", "alert",
+                    "[]", 0.9, 1, "notified", f"calibration-alert-{delivery_status}-{index}",
+                    None, sent, delivery_status, sent, sent,
+                ),
+            )
+            occurred = (now - dt.timedelta(days=start - 1 - index * 5)).isoformat()
+            connection.execute(
+                """
+                INSERT INTO operations(
+                    event_id, field_id, disease_id, operation_type, occurred_at,
+                    payload_json, source_ref, created_at
+                ) VALUES(?,?,?,?,?,?,?,?)
+                """,
+                (
+                    f"calibration-op-{delivery_status}-{index}", "field_1",
+                    "powdery_mildew", "clean_inspection",
+                    occurred, "{}", "test", occurred,
+                ),
+            )
+        connection.commit()
+
+    def test_covered_alerts_do_not_calibrate_the_threshold(self):
+        self.write_series()
+        connection = self.connection()
+        self.calibration_alerts(connection, delivery_status="covered")
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        records = MODULE.run_field_investigations(connection, profile, str(self.repo))
+        self.assertEqual(
+            [item for item in records if item["topic"] == "alert_calibration"], [],
+        )
+
+    def test_raised_threshold_is_not_reproposed_from_older_alerts(self):
+        self.write_series()
+        connection = self.connection()
+        self.calibration_alerts(connection)
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        records = MODULE.run_field_investigations(connection, profile, str(self.repo))
+        candidates = MODULE.investigation_candidates(connection, profile, records)
+        calibration = [
+            item for item in candidates
+            if item["kind"] == "investigation:alert_calibration"
+        ][0]
+        proposal = MODULE.create_proposal(connection, calibration)
+        result = MODULE.mode_decision(connection, {
+            **self.params(), "proposal_id": proposal["id"],
+            "decision": "accepted", "option_id": "raise_alert_threshold",
+            "note": "raise it",
+        })
+        self.assertEqual(result["status"], "success", result)
+        thresholds = MODULE.field_alert_thresholds(connection, "field_1")
+        self.assertTrue(thresholds["raised"])
+        self.assertTrue(thresholds["updated_at"])
+        rerun = MODULE.run_field_investigations(connection, profile, str(self.repo))
+        self.assertEqual(
+            [item for item in rerun if item["topic"] == "alert_calibration"], [],
+        )
+
     def test_non_finite_values_and_non_object_json_columns_are_rejected(self):
+        with self.assertRaises(ValueError):
+            INVESTIGATIONS.json_text({"value": float("nan")})
         self.assertEqual(INVESTIGATIONS.as_float("nan"), 0.0)
         self.assertEqual(INVESTIGATIONS.as_float("inf"), 0.0)
         self.assertEqual(INVESTIGATIONS.as_float("-inf"), 0.0)

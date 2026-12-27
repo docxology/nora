@@ -101,7 +101,9 @@ def timed_association(ctx):
     """Do two channels of one experiment change together or in sequence?"""
     params = ctx.get("params") or {}
     first_spec, second_spec = params.get("driver") or {}, params.get("response") or {}
-    minimum = int(params.get("min_pairs") or MIN_STEP_PAIRS)
+    minimum = engine.as_int(params.get("min_pairs"), MIN_STEP_PAIRS)
+    if minimum is None or minimum < 1:
+        minimum = MIN_STEP_PAIRS
     first_points, second_points = channel_points(ctx, first_spec), channel_points(ctx, second_spec)
     names = analyses.series_label(first_spec), analyses.series_label(second_spec)
     finding = analyses.base_finding(
@@ -196,7 +198,10 @@ def required_pairs(rho):
     """New pairs needed to see this strength again nine times out of ten."""
     # One-sided test at CONFIRM_ALPHA. The factor covers the serial dependence
     # that differencing introduces, for which the test halves the sample.
-    strength = math.atanh(min(0.99, max(0.05, abs(rho))))
+    value = engine.as_float(rho)
+    if value is None:
+        return MIN_CONFIRM_PAIRS
+    strength = math.atanh(min(0.99, max(0.05, abs(value))))
     return int(min(MAX_CONFIRM_PAIRS, max(
         MIN_CONFIRM_PAIRS, math.ceil(2 * (((1.645 + 1.282) / strength) ** 2 + 3)),
     )))
@@ -206,16 +211,20 @@ def confirmation_params(question, finding, now=None):
     """Freeze what was found, so that later data can only pass or fail it."""
     metrics = finding.get("metrics") or {}
     params = question.get("params") or {}
-    rho = metrics.get("strongest_rho")
+    rho = engine.as_float(metrics.get("strongest_rho"))
     if rho is None or not params.get("driver") or not params.get("response"):
         return None
     driver, response = dict(params["driver"]), dict(params["response"])
     if question["analysis"] == "timed_association":
-        step, lag = float(metrics["step_seconds"]), int(metrics["strongest_lag_steps"])
+        step = engine.as_float(metrics.get("step_seconds"))
+        lag = engine.as_int(metrics.get("strongest_lag_steps"))
     else:
-        step, lag = 86400.0, int(metrics["strongest_lag_days"])
+        step = 86400.0
+        lag = engine.as_int(metrics.get("strongest_lag_days"))
         if metrics.get("driver_hours"):
             driver["hours"] = metrics["driver_hours"]
+    if step is None or step <= 0 or lag is None:
+        return None
     return {
         "driver": driver, "response": response,
         "step_seconds": step, "lag_steps": lag, "expected_rho": rho,
@@ -253,8 +262,18 @@ def confirm_association(ctx):
     found_at = engine.parse_moment(params.get("found_at"))
     if found_at is None:
         raise ValueError("a confirmation needs the time of the discovery")
-    step, lag = float(params["step_seconds"]), int(params["lag_steps"])
-    expected, needed = float(params["expected_rho"]), int(params["required_pairs"])
+    step = engine.as_float(params.get("step_seconds"))
+    lag = engine.as_int(params.get("lag_steps"))
+    expected = engine.as_float(params.get("expected_rho"))
+    needed = engine.as_int(params.get("required_pairs"))
+    if step is None or step <= 0:
+        raise ValueError("a confirmation needs a finite positive step")
+    if lag is None:
+        raise ValueError("a confirmation needs a finite lag")
+    if expected is None:
+        raise ValueError("a confirmation needs a finite expected correlation")
+    if needed is None or needed < 1:
+        raise ValueError("a confirmation needs a positive required_pairs count")
     daily = step == 86400.0
     now = ctx.get("now") or engine.utcnow()
     today = now.date() if isinstance(now, dt.datetime) else now
@@ -271,7 +290,7 @@ def confirm_association(ctx):
         else:
             source.pop("max_lines", None)
             source["max_bytes"] = max(
-                int(source.get("max_bytes") or 0), CONFIRM_MAX_BYTES,
+                engine.as_int(source.get("max_bytes"), 0) or 0, CONFIRM_MAX_BYTES,
             )
         spec["source"] = source
         if daily:
@@ -322,7 +341,9 @@ def settle_original(connection, question, finding):
     if question.get("analysis") != "confirm_association" \
             or finding.get("verdict") != engine.VERDICT_NOT_MATERIAL:
         return
-    original = int((question.get("params") or {}).get("original_question") or 0)
+    original = engine.as_int(
+        (question.get("params") or {}).get("original_question"), 0,
+    ) or 0
     connection.execute(
         "UPDATE findings SET status='refuted', updated_at=? WHERE question_id=? AND status='open'",
         (engine.iso_now(), original),
@@ -369,16 +390,31 @@ def scan_running_experiments(connection, context, limits=None):
     """Pair the channels of running experiments that overlap in time."""
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
     deadline = limits.get("deadline_monotonic")
-    max_checks = int(context.get("max_pair_checks") or limits.get("max_pair_checks") or 2000)
+    deadline_value = None if deadline is None else engine.as_float(deadline)
+    max_checks = engine.as_int(
+        context.get("max_pair_checks") or limits.get("max_pair_checks") or 2000,
+        2000,
+    )
+    if max_checks is None or max_checks < 0:
+        max_checks = 2000
 
     def expired():
-        return deadline is not None and time.monotonic() >= float(deadline)
+        if deadline is None:
+            return False
+        if deadline_value is None:
+            return True
+        return time.monotonic() >= deadline_value
 
     if expired():
         return []
     channels = []
-    for path in analyses.journal_paths(context.get("journal_dirs"), int(limits["max_files"])):
-        records = analyses.read_journal(path, max_lines=int(limits["max_lines"]))
+    for path in analyses.journal_paths(
+        context.get("journal_dirs"),
+        engine.as_int(limits.get("max_files"), 12) or 12,
+    ):
+        records = analyses.read_journal(
+            path, max_lines=engine.as_int(limits.get("max_lines"), 400) or 400,
+        )
         moments = [m for m in (analyses.record_moment(r) for r in records) if m]
         if len(moments) < MIN_STEP_PAIRS or not 0 < typical_step(moments) <= MAX_STEP_SECONDS:
             continue
@@ -396,16 +432,19 @@ def scan_running_experiments(connection, context, limits=None):
                 "window": (min(moments), max(moments)),
             })
     raised = []
-    budget = int(context.get("max_new_pairs") or 2)
+    budget = engine.as_int(
+        context.get("max_new_pairs") or limits.get("max_new_pairs") or 2, 2,
+    )
+    if budget is None or budget < 0:
+        budget = 0
     known = {row["fingerprint"] for row in connection.execute(
         "SELECT fingerprint FROM questions"
     )}
     checked = 0
     for index, second in enumerate(channels):
         for first in channels[:index]:
-            if len(raised) >= budget or checked >= max_checks or expired():
+            if len(raised) >= budget or expired():
                 return raised
-            checked += 1
             if min(first["window"][1], second["window"][1]) <= \
                     max(first["window"][0], second["window"][0]):
                 continue
@@ -414,15 +453,20 @@ def scan_running_experiments(connection, context, limits=None):
             # A growing record can show what a short one could not.
             params["min_interval_seconds"] = 3600
             claim = f"{first['label']} and {second['label']} are related"
-            if engine.question_fingerprint(
+            fingerprint = engine.question_fingerprint(
                 second["subject"], "timed_association", params,
-            ) in known:
+            )
+            if fingerprint in known:
                 continue
+            if checked >= max_checks:
+                return raised
+            checked += 1
             question = engine.open_question(
                 connection, second["subject"], claim, "timed_association", params,
                 source=engine.SOURCE_SIGNAL,
                 origin=f"timed:{first['name']}~{second['name']}", priority=45,
             )
+            known.add(fingerprint)
             if question.get("created"):
                 raised.append(question)
     return raised

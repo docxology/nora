@@ -24,9 +24,17 @@ COPY program.yaml /opt/nora/program.yaml
 COPY skills/research_agent  /opt/nora/skills/research_agent
 COPY skills/monitor_summary /opt/nora/skills/monitor_summary
 COPY skills/validate_skill  /opt/nora/skills/validate_skill
-# Shipped as a starting point; task 029 has status: template, so activate it
-# (status: pending) when the host should run autonomous research cycles.
+# Ship the autonomous research task as a starting point. The source template
+# uses board paths; rewrite them to the image's /opt/nora state and monitor
+# mounts so the shipped copy works under the read-only root. Task 029 has
+# status: template, so activate it (status: pending) when the host should run
+# autonomous research cycles.
 COPY tasks/029_autonomous_research_cycle.yaml /opt/nora/tasks/
+RUN sed -i \
+    -e 's#/root/\.picoclaw/workspace/research#/opt/nora/state/research#g' \
+    -e 's#/tmp/monitors#/opt/nora/monitors#g' \
+    -e 's#/root/nano-os-agent/experiments\.jsonl#/opt/nora/state/experiments.jsonl#g' \
+    /opt/nora/tasks/029_autonomous_research_cycle.yaml
 
 RUN mkdir -p /opt/nora/state /opt/nora/monitors && chown -R nora /opt/nora
 USER nora

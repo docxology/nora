@@ -1,5 +1,5 @@
 diff --git a/pkg/agent/agent_message.go b/pkg/agent/agent_message.go
-index 419664ed..335dd0bd 100644
+index 419664e..335dd0b 100644
 --- a/pkg/agent/agent_message.go
 +++ b/pkg/agent/agent_message.go
 @@ -205,6 +205,25 @@ func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage)
@@ -44,7 +44,7 @@ index b19ea75..375f437 100644
  		Context:    bus.NewOutboundContext(channel, chatID, ""),
  		SessionKey: sessionKey,
 diff --git a/pkg/agent/context.go b/pkg/agent/context.go
-index 74c278f3..2e18a953 100644
+index 74c278f..2e18a95 100644
 --- a/pkg/agent/context.go
 +++ b/pkg/agent/context.go
 @@ -174,9 +174,9 @@ func (cb *ContextBuilder) getIdentity(includeToolUseRule bool) string {
@@ -60,15 +60,33 @@ index 74c278f3..2e18a953 100644
  ## Workspace
  Your workspace is at: %s
 diff --git a/pkg/agent/pipeline_execute.go b/pkg/agent/pipeline_execute.go
-index 59e3331..e422a2c 100644
+index 59e3331..5c806e7 100644
 --- a/pkg/agent/pipeline_execute.go
 +++ b/pkg/agent/pipeline_execute.go
-@@ -615,6 +615,15 @@ toolLoop:
+@@ -32,7 +32,16 @@ func toolErrorSummary(result *tools.ToolResult) string {
+ }
+ 
+ func inferSkillNamesFromToolCall(ts *turnState, toolName string, toolArgs map[string]any) []string {
+-	if ts == nil || toolName != "read_file" {
++	if ts == nil {
++		return nil
++	}
++	if isGenericStructuredSkillTool(toolName) {
++		if skill := structuredSkillNameFromArgs(toolArgs); skill != "" {
++			return []string{normalizeStructuredSkillName(skill)}
++		}
++		return nil
++	}
++	if toolName != "read_file" {
+ 		return nil
+ 	}
+ 
+@@ -615,6 +624,15 @@ toolLoop:
  			toolResult = tools.ErrorResult("hook returned nil tool result")
  		}
  
 +		if !toolResult.IsError && !toolResult.ResponseHandled &&
-+			isTrustedStructuredSkillTool(toolName) &&
++			isTrustedStructuredSkillTool(toolName, toolArgs) &&
 +			al.publishStructuredResponseIfNeeded(ctx, ts.channel, ts.chatID, ts.sessionKey, toolResult.ForLLM, true) {
 +			toolResult.ResponseHandled = true
 +			toolResult.Silent = true
@@ -79,62 +97,12 @@ index 59e3331..e422a2c 100644
  		if len(toolResult.Media) > 0 && toolResult.ResponseHandled {
  			parts := make([]bus.MediaPart, 0, len(toolResult.Media))
  			for _, ref := range toolResult.Media {
-diff --git a/pkg/commands/cmd_start.go b/pkg/commands/cmd_start.go
-index 8b500aa1..7980d4bf 100644
---- a/pkg/commands/cmd_start.go
-+++ b/pkg/commands/cmd_start.go
-@@ -8,7 +8,7 @@ func startCommand() Definition {
- 		Description: "Start the bot",
- 		Usage:       "/start",
- 		Handler: func(_ context.Context, req Request, _ *Runtime) error {
--			return req.Reply("Hello! I am PicoClaw 🦞")
-+			return req.Reply("PicoClaw 🍇 is the board orchestrator. I load local contracts and skills, and route hardware through nano-os-agent.")
- 		},
- 	}
- }
-diff --git a/pkg/env.go b/pkg/env.go
-index b9a77dab..f116f414 100644
---- a/pkg/env.go
-+++ b/pkg/env.go
-@@ -3,7 +3,7 @@
- package pkg
- 
- const (
--	Logo = "🦞"
-+	Logo = "🍇"
- 	// AppName is the name of the app
- 	AppName = "PicoClaw"
- 
-diff --git a/pkg/gateway/gateway.go b/pkg/gateway/gateway.go
-index c95f586d..68b8898c 100644
---- a/pkg/gateway/gateway.go
-+++ b/pkg/gateway/gateway.go
-@@ -487,6 +487,8 @@ func setupAndStartServices(
- 		fmt.Println("✓ Device event service started")
- 	}
- 
-+	runningServices.HealthServer.SetReady(true)
-+
- 	return runningServices, nil
- }
- 
-@@ -494,6 +496,10 @@ func stopAndCleanupServices(runningServices *services, shutdownTimeout time.Dura
- 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
- 	defer shutdownCancel()
- 
-+	if runningServices.HealthServer != nil {
-+		runningServices.HealthServer.SetReady(false)
-+	}
-+
- 	// reload should not stop channel manager
- 	if !isReload && runningServices.ChannelManager != nil {
- 		runningServices.ChannelManager.StopAll(shutdownCtx)
 diff --git a/pkg/agent/vineyard_structured_delivery.go b/pkg/agent/vineyard_structured_delivery.go
 new file mode 100644
-index 0000000..7bdd445
+index 0000000..8f2704c
 --- /dev/null
 +++ b/pkg/agent/vineyard_structured_delivery.go
-@@ -0,0 +1,573 @@
+@@ -0,0 +1,704 @@
 +// PicoClaw - Ultra-lightweight personal AI agent
 +
 +package agent
@@ -202,7 +170,19 @@ index 0000000..7bdd445
 +		}
 +	}
 +
-+	parts := al.structuredPayloadMediaParts(payload)
++	parts, attempted, failed := al.structuredPayloadMediaParts(payload)
++	if payload.MustAttachImage && (len(parts) == 0 || failed > 0) {
++		logger.WarnCF("agent", "Structured payload requires media but attachment resolution failed", map[string]any{
++			"channel":         channel,
++			"chat_id":         chatID,
++			"media_attempted": attempted,
++			"media_parts":     len(parts),
++			"media_failed":    failed,
++		})
++		return false
++	}
++
++	mediaDelivered := false
 +	if len(parts) > 0 {
 +		outbound := bus.OutboundMediaMessage{
 +			Channel:    channel,
@@ -218,20 +198,71 @@ index 0000000..7bdd445
 +					"chat_id": chatID,
 +					"error":   err.Error(),
 +				})
++			} else {
++				mediaDelivered = true
 +			}
 +		} else if al.bus != nil {
-+			_ = al.bus.PublishOutboundMedia(ctx, outbound)
++			if err := al.bus.PublishOutboundMedia(ctx, outbound); err != nil {
++				logger.WarnCF("agent", "Failed to publish structured media payload", map[string]any{
++					"channel": channel,
++					"chat_id": chatID,
++					"error":   err.Error(),
++				})
++			} else {
++				mediaDelivered = true
++			}
++		} else {
++			logger.WarnCF("agent", "No media channel available for structured payload", map[string]any{
++				"channel": channel,
++				"chat_id": chatID,
++			})
++		}
++	}
++	if payload.MustAttachImage && !mediaDelivered {
++		logger.WarnCF("agent", "Structured payload required media delivery but media was not delivered", map[string]any{
++			"channel":     channel,
++			"chat_id":     chatID,
++			"media_parts": len(parts),
++		})
++		return false
++	}
++
++	textDelivered := false
++	if text != "" {
++		if al.bus == nil {
++			logger.WarnCF("agent", "Cannot publish structured text: outbound bus is unavailable", map[string]any{
++				"channel": channel,
++				"chat_id": chatID,
++			})
++		} else {
++			msg := bus.OutboundMessage{
++				Context:    bus.NewOutboundContext(channel, chatID, ""),
++				SessionKey: sessionKey,
++				Content:    text,
++			}
++			markFinalOutbound(&msg)
++			if err := al.bus.PublishOutbound(ctx, msg); err != nil {
++				logger.WarnCF("agent", "Failed to publish structured text payload", map[string]any{
++					"channel": channel,
++					"chat_id": chatID,
++					"error":   err.Error(),
++				})
++			} else {
++				textDelivered = true
++			}
 +		}
 +	}
 +
-+	if text != "" {
-+		msg := bus.OutboundMessage{
-+			Context:    bus.NewOutboundContext(channel, chatID, ""),
-+			SessionKey: sessionKey,
-+			Content:    text,
-+		}
-+		markFinalOutbound(&msg)
-+		_ = al.bus.PublishOutbound(ctx, msg)
++	if !mediaDelivered && !textDelivered {
++		logger.WarnCF("agent", "Structured payload was not delivered", map[string]any{
++			"channel":         channel,
++			"chat_id":         chatID,
++			"media_attempted": attempted,
++			"media_parts":     len(parts),
++			"media_failed":    failed,
++			"text_len":        len(text),
++		})
++		return false
 +	}
 +
 +	logger.InfoCF("agent", "Published structured Telegram payload", map[string]any{
@@ -281,7 +312,7 @@ index 0000000..7bdd445
 +	return candidates
 +}
 +
-+func (al *AgentLoop) structuredPayloadMediaParts(payload structuredTelegramPayload) []bus.MediaPart {
++func (al *AgentLoop) structuredPayloadMediaParts(payload structuredTelegramPayload) ([]bus.MediaPart, int, int) {
 +	var attachments []structuredAttachment
 +	if len(payload.Media) > 0 {
 +		attachments = payload.Media
@@ -299,18 +330,25 @@ index 0000000..7bdd445
 +			attachments = []structuredAttachment{{Type: "photo", Path: path}}
 +		}
 +	}
++	attempted := len(attachments)
++	if attempted == 0 {
++		return nil, 0, 0
++	}
 +	if al.mediaStore == nil {
-+		return nil
++		return nil, attempted, attempted
 +	}
 +	roots := al.structuredMediaRoots()
-+	parts := make([]bus.MediaPart, 0, len(attachments))
++	parts := make([]bus.MediaPart, 0, attempted)
++	failed := 0
 +	for _, attachment := range attachments {
 +		path := firstNonEmpty(attachment.Path, attachment.SourcePath)
 +		if path == "" {
++			failed++
 +			continue
 +		}
 +		resolved, contentType, err := resolveStructuredMediaPath(path, roots)
 +		if err != nil {
++			failed++
 +			logger.WarnCF("agent", "Rejected structured media path", map[string]any{
 +				"path":  path,
 +				"error": err.Error(),
@@ -324,6 +362,7 @@ index 0000000..7bdd445
 +			CleanupPolicy: media.CleanupPolicyForgetOnly,
 +		}, "structured-telegram")
 +		if err != nil {
++			failed++
 +			logger.WarnCF("agent", "Failed to register structured media path", map[string]any{
 +				"path":  path,
 +				"error": err.Error(),
@@ -338,7 +377,7 @@ index 0000000..7bdd445
 +			ContentType: contentType,
 +		})
 +	}
-+	return parts
++	return parts, attempted, failed
 +}
 +
 +const structuredMediaMaxBytes = int64(config.DefaultMaxMediaSize)
@@ -351,35 +390,85 @@ index 0000000..7bdd445
 +	".gif":  "image/gif",
 +}
 +
-+func isTrustedStructuredSkillTool(toolName string) bool {
++var structuredTrustedSkillNames = map[string]struct{}{
++	"daily-vineyard-briefing":  {},
++	"black-rot-risk":           {},
++	"proactive-field-agent":    {},
++	"farmer-notify":            {},
++	"farmer-feedback-capture":  {},
++	"vineyard-model-explainer": {},
++}
++
++func normalizeStructuredSkillName(name string) string {
++	name = strings.ToLower(strings.TrimSpace(name))
++	return strings.ReplaceAll(name, "_", "-")
++}
++
++func isAllowedStructuredSkillName(name string) bool {
++	_, ok := structuredTrustedSkillNames[normalizeStructuredSkillName(name)]
++	return ok
++}
++
++func structuredSkillNameFromArgs(toolArgs map[string]any) string {
++	if len(toolArgs) == 0 {
++		return ""
++	}
++	for _, key := range []string{"skill_name", "skillName", "skill", "name"} {
++		raw, ok := toolArgs[key]
++		if !ok {
++			continue
++		}
++		value, ok := raw.(string)
++		if !ok {
++			return ""
++		}
++		return strings.TrimSpace(value)
++	}
++	return ""
++}
++
++func isGenericStructuredSkillTool(toolName string) bool {
++	name := strings.ToLower(strings.TrimSpace(toolName))
++	if name == "call_skill" || name == "run_skill" || name == "skill" {
++		return true
++	}
++	if strings.HasPrefix(name, "mcp_") {
++		if strings.Contains(name, "call_skill") || strings.Contains(name, "run_skill") {
++			return true
++		}
++		if strings.HasSuffix(name, "_skill") || strings.HasSuffix(name, "_skill_tool") {
++			return true
++		}
++	}
++	return false
++}
++
++func isDirectStructuredSkillTool(toolName string) bool {
 +	name := strings.ToLower(strings.TrimSpace(toolName))
 +	if name == "" {
 +		return false
 +	}
-+	switch name {
-+	case "call_skill", "run_skill", "skill",
-+		"daily-vineyard-briefing", "daily_vineyard_briefing",
-+		"black-rot-risk", "black_rot_risk",
-+		"proactive-field-agent", "proactive_field_agent",
-+		"farmer-notify", "farmer_notify",
-+		"farmer-feedback-capture", "farmer_feedback_capture",
-+		"vineyard-model-explainer", "vineyard_model_explainer":
++	normalized := strings.ReplaceAll(name, "_", "-")
++	if _, ok := structuredTrustedSkillNames[normalized]; ok {
 +		return true
 +	}
-+	if strings.HasPrefix(name, "mcp_") {
-+		for _, marker := range []string{
-+			"call_skill", "run_skill",
-+			"daily-vineyard-briefing", "daily_vineyard_briefing",
-+			"black-rot-risk", "black_rot_risk",
-+			"proactive-field-agent", "proactive_field_agent",
-+			"farmer-notify", "farmer_notify",
-+			"farmer-feedback-capture", "farmer_feedback_capture",
-+			"vineyard-model-explainer", "vineyard_model_explainer",
-+		} {
-+			if strings.Contains(name, marker) {
++	if strings.HasPrefix(normalized, "mcp-") {
++		for allowed := range structuredTrustedSkillNames {
++			if strings.HasSuffix(normalized, "-"+allowed) ||
++				strings.Contains(normalized, "-"+allowed+"-") {
 +				return true
 +			}
 +		}
++	}
++	return false
++}
++
++func isTrustedStructuredSkillTool(toolName string, toolArgs map[string]any) bool {
++	if isDirectStructuredSkillTool(toolName) {
++		return true
++	}
++	if isGenericStructuredSkillTool(toolName) {
++		return isAllowedStructuredSkillName(structuredSkillNameFromArgs(toolArgs))
 +	}
 +	return false
 +}
@@ -469,6 +558,16 @@ index 0000000..7bdd445
 +		rel, err := filepath.Rel(rootAbs, clean)
 +		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 +			continue
++		}
++		rootInfo, err := os.Lstat(rootAbs)
++		if err != nil {
++			continue
++		}
++		if rootInfo.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("approved media root must not be a symlink")
++		}
++		if !rootInfo.IsDir() {
++			return "", fmt.Errorf("approved media root must be a directory")
 +		}
 +		rootResolved, err := filepath.EvalSymlinks(rootAbs)
 +		if err != nil {
@@ -708,3 +807,53 @@ index 0000000..7bdd445
 +		strings.Contains(lower, "15.0%") &&
 +		strings.Contains(lower, "personalized")
 +}
+diff --git a/pkg/commands/cmd_start.go b/pkg/commands/cmd_start.go
+index 8b500aa..7980d4b 100644
+--- a/pkg/commands/cmd_start.go
++++ b/pkg/commands/cmd_start.go
+@@ -8,7 +8,7 @@ func startCommand() Definition {
+ 		Description: "Start the bot",
+ 		Usage:       "/start",
+ 		Handler: func(_ context.Context, req Request, _ *Runtime) error {
+-			return req.Reply("Hello! I am PicoClaw 🦞")
++			return req.Reply("PicoClaw 🍇 is the board orchestrator. I load local contracts and skills, and route hardware through nano-os-agent.")
+ 		},
+ 	}
+ }
+diff --git a/pkg/env.go b/pkg/env.go
+index b9a77da..f116f41 100644
+--- a/pkg/env.go
++++ b/pkg/env.go
+@@ -3,7 +3,7 @@
+ package pkg
+ 
+ const (
+-	Logo = "🦞"
++	Logo = "🍇"
+ 	// AppName is the name of the app
+ 	AppName = "PicoClaw"
+ 
+diff --git a/pkg/gateway/gateway.go b/pkg/gateway/gateway.go
+index 4159293..958f147 100644
+--- a/pkg/gateway/gateway.go
++++ b/pkg/gateway/gateway.go
+@@ -529,6 +529,8 @@ func setupAndStartServices(
+ 		fmt.Println("✓ Device event service started")
+ 	}
+ 
++	runningServices.HealthServer.SetReady(true)
++
+ 	return runningServices, nil
+ }
+ 
+@@ -536,6 +538,10 @@ func stopAndCleanupServices(runningServices *services, shutdownTimeout time.Dura
+ 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+ 	defer shutdownCancel()
+ 
++	if runningServices.HealthServer != nil {
++		runningServices.HealthServer.SetReady(false)
++	}
++
+ 	// reload should not stop channel manager
+ 	if !isReload && runningServices.ChannelManager != nil {
+ 		runningServices.ChannelManager.StopAll(shutdownCtx)

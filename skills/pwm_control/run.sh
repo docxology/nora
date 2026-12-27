@@ -18,6 +18,23 @@ PY
     exit 1
 }
 
+realpath_of() {
+    python3 - "$1" <<'PY'
+import os, sys
+print(os.path.realpath(sys.argv[1]))
+PY
+}
+
+check_pwm_path() {
+    target="$1"
+    label="$2"
+    real="$(realpath_of "$target")" || fail "${label} could not be resolved"
+    case "$real" in
+        /sys/devices/*|/sys/class/pwm|/sys/class/pwm/*) ;;
+        *) fail "${label} must resolve under /sys/devices or /sys/class/pwm" ;;
+    esac
+}
+
 case "$CH" in
     ''|*[!0-9]*) fail "channel must be a non-negative integer" ;;
     0|[1-9]|[1-9][0-9]) ;;
@@ -48,8 +65,11 @@ esac
 [ "$DUTY" -le "$PERIOD" ] || fail "duty_cycle must not exceed period"
 
 PWM_DIR="${CHIP}/pwm${CH}"
-if [ -L "$CHIP" ] || [ -L "$PWM_DIR" ]; then
-    fail "PWM sysfs path must not be a symlink"
+if [ -e "$CHIP" ] || [ -L "$CHIP" ]; then
+    check_pwm_path "$CHIP" "PWM chip"
+fi
+if [ -L "$PWM_DIR" ]; then
+    check_pwm_path "$PWM_DIR" "PWM channel"
 fi
 
 # 1. Export if needed
@@ -73,9 +93,7 @@ fi
 if [ ! -d "$PWM_DIR" ]; then
     fail "Failed to export PWM channel $CH"
 fi
-if [ -L "$PWM_DIR" ]; then
-    fail "PWM sysfs path must not be a symlink"
-fi
+check_pwm_path "$PWM_DIR" "PWM channel"
 for ATTR in period duty_cycle enable; do
     if [ -L "${PWM_DIR}/${ATTR}" ]; then
         fail "PWM attribute ${ATTR} must not be a symlink"

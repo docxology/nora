@@ -30,6 +30,10 @@ DEFAULT_REPO = "/root/.picoclaw/workspace/goidanich"
 DEFAULT_STATE_DIR = "/root/.picoclaw/workspace/proactive_field"
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def repo_path(context):
     incoming = (context or {}).get("params_in") or {}
     return str(incoming.get("repo_path") or os.environ.get("GOIDANICH_REPO") or DEFAULT_REPO)
@@ -48,7 +52,7 @@ def configured_records(repo):
     except OSError:
         return []
     try:  # the test and desktop configurations are JSON-compatible
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
         if isinstance(parsed, dict):
             return parsed.get("fields") or []
     except ValueError:
@@ -371,7 +375,10 @@ def history_entities(repo):
     if not database.exists():
         return []
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with sqlite3.connect(
+            f"file:{database}?mode=ro", uri=True, timeout=15.0,
+        ) as connection:
+            connection.execute("PRAGMA busy_timeout=15000")
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 "SELECT entity_id, kind, label, station, station_name, group_key, distance_km "
@@ -404,7 +411,10 @@ def history_source(repo, table, key, entity_id=None, station=None, label=None):
     return {
         "kind": "sqlite", "path": str(history_database(repo)), "table": table,
         "columns": [key], "time_column": "day", "where": where, "where_values": [value],
-        "label": label or f"{table}.{key}", "limit": 2000,
+        # Seasonal anomaly detection compares up to eight earlier seasons of
+        # daily values; a 2,000-row cap truncated the oldest seasons and made
+        # the finding unreachable. `None` asks the reader for the full series.
+        "label": label or f"{table}.{key}", "limit": None,
         "provenance": "modelled" if table == "daily_model_history" else "observed",
     }
 
@@ -818,7 +828,8 @@ def climate_series(context):
     if not database.exists():
         return []
     try:
-        with sqlite3.connect(database) as connection:
+        with sqlite3.connect(database, timeout=15.0) as connection:
+            connection.execute("PRAGMA busy_timeout=15000")
             rows = connection.execute(
                 """
                 SELECT DISTINCT field_id, metric

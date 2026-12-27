@@ -29,15 +29,17 @@ no `embedding`/`dimension` fields and exits nonzero.
 
 ### Path confinement
 - Image paths must be absolute, contain no `..` traversal, and resolve under
-  configured roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`, `NORA_MEDIA_DIR`,
-  `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the dedicated `/tmp/nora`
-  temporary root, the legacy `/tmp/observations` directory, or the exact
-  legacy capture files (`/tmp/capture.jpg`, `/tmp/test_photo.jpg`,
-  `/tmp/test_capture.jpg`, `/tmp/sync_frame.jpg`, `/tmp/frame.jpg`,
-  `/tmp/vision_sync.jpg`). Arbitrary `/tmp` files and symlink escapes are
-  rejected.
-- Model paths must resolve under those media roots plus `/root/models`,
-  `/root/libs_patch`, `/root/cvitek-tdl-sdk-sg200x/cvimodel`, or directories
-  in `NORA_MODEL_DIRS`.
+  symlink-free configured roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`,
+  `NORA_MEDIA_DIR`, `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the fixed
+  symlink-free `/tmp/nora` root, the symlink-free legacy `/tmp/observations`
+  directory, or the exact legacy capture files (`/tmp/capture.jpg`,
+  `/tmp/test_photo.jpg`, `/tmp/test_capture.jpg`, `/tmp/sync_frame.jpg`,
+  `/tmp/frame.jpg`, `/tmp/vision_sync.jpg`). `TMPDIR` is never trusted;
+  arbitrary `/tmp` files, root directory paths, symlinked roots/components,
+  and symlinked legacy files are rejected (the platform `/tmp -> /private/tmp`
+  alias is handled).
+- Model paths must resolve under those media roots plus symlink-free
+  `/root/models`, `/root/libs_patch`,
+  `/root/cvitek-tdl-sdk-sg200x/cvimodel`, or directories in `NORA_MODEL_DIRS`.
 - Missing/empty files or paths escaping those roots return `status: "error"`
   with a nonzero exit code. Images larger than 50 MiB are rejected.

@@ -17,12 +17,13 @@ import socket
 import sqlite3
 import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -31,6 +32,30 @@ MAX_MEDIA_GROUP = 10
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_DIR_MODE = 0o700
 HELD_PART_STATES = frozenset({"inflight", "uncertain", "permanent_error"})
+MEDIA_GROUP_TYPES = frozenset({"photo", "video", "audio", "document"})
+PROPOSAL_DB_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+DELIVERY_JSON_SUFFIX = ".json"
+WORKSPACE_MEDIA_DIRS = frozenset({"results", "artifacts"})
+SENSITIVE_MEDIA_SUFFIXES = frozenset({
+    ".db", ".db-wal", ".db-shm", ".db-journal",
+    ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal", ".sql",
+    ".json", ".jsonl", ".ndjson",
+    ".yaml", ".yml", ".env", ".toml", ".ini", ".conf", ".cfg",
+    ".py", ".pyc", ".pyo", ".sh", ".bash", ".zsh", ".fish", ".pl", ".rb", ".php",
+    ".js", ".mjs", ".cjs", ".jsx", ".go", ".rs", ".c", ".h", ".cc", ".cpp",
+    ".hpp", ".java", ".kt", ".lua",
+    ".pem", ".key", ".crt", ".cer", ".der", ".p12", ".pfx", ".jks", ".ppk",
+    ".gpg", ".asc", ".token", ".secret", ".log",
+})
+SENSITIVE_MEDIA_NAMES = frozenset({
+    ".env", "nora.env", "program.yaml", "agent_config.yaml", "equipment.json",
+    "proactive_field.db", "proposals.db", "config", "configuration",
+    ".netrc", ".npmrc", ".pypirc", ".htpasswd", ".gitconfig",
+    ".bash_history", ".zsh_history", "authorized_keys", "known_hosts",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "shadow", "passwd", "sudoers",
+})
+_EXTRA_TRUSTED_ROOTS = []
 
 
 def _real_path(value):
@@ -45,24 +70,188 @@ def _is_within(path, root):
         return False
 
 
-def _configured_trusted_roots():
+def _append_root(roots, value):
+    if not value:
+        return
+    try:
+        root = _real_path(value)
+    except (OSError, ValueError):
+        return
+    if root == Path("/"):
+        return
+    if root not in roots:
+        roots.append(root)
+
+
+def _split_env_paths(name):
+    raw = os.environ.get(name) or ""
+    parts = raw.replace(",", os.pathsep).split(os.pathsep)
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _configured_state_roots():
     roots = []
+    for key in ("NORA_STATE_DIR", "SKILL_STATE_DIR", "PICOCLAW_STATE_DIR"):
+        for raw in _split_env_paths(key):
+            _append_root(roots, raw)
+    home = os.environ.get("PICOCLAW_HOME") or "/root/.picoclaw"
+    _append_root(roots, Path(home) / "workspace" / "proactive_field")
+    _append_root(roots, "/root/.picoclaw/workspace/proactive_field")
+    _append_root(roots, "/opt/nora/state")
+    return roots
+
+
+def _configured_workspace_roots():
+    roots = []
+    home = os.environ.get("PICOCLAW_HOME") or "/root/.picoclaw"
+    _append_root(roots, Path(home) / "workspace")
+    _append_root(roots, "/root/.picoclaw/workspace")
+    return roots
+
+
+def _configured_outbox_roots(source_path=None):
+    roots = []
+    for raw in _EXTRA_TRUSTED_ROOTS:
+        _append_root(roots, raw)
+    for raw in _split_env_paths("NORA_OUTBOX_DIR"):
+        _append_root(roots, raw)
+    outbox_values = _split_env_paths("PICOCLAW_OUTBOX")
+    for raw in outbox_values or ["/tmp/picoclaw_outbox"]:
+        _append_root(roots, raw)
+    if source_path is not None:
+        _append_root(roots, Path(os.path.abspath(str(source_path))).parent)
+    unsafe = _unsafe_outbox_roots()
+    return [root for root in roots if root not in unsafe]
+
+
+def _configured_trusted_roots():
+    roots = list(_configured_outbox_roots())
+    for root in _configured_state_roots():
+        if root not in roots:
+            roots.append(root)
+    for raw in _split_env_paths("NORA_TRUSTED_ROOTS"):
+        _append_root(roots, raw)
+    return roots
+
+
+def _delivery_json_roots(source_path=None):
+    roots = list(_configured_outbox_roots(source_path))
+    for state in _configured_state_roots():
+        _append_root(roots, state / "delivery")
+    return roots
+
+
+def _approved_media_roots(source_path=None, candidate=None):
+    roots = list(_configured_outbox_roots(source_path))
+    for name in ("NORA_MEDIA_DIR", "NORA_MEDIA_DIRS", "NORA_CAPTURE_DIR"):
+        for raw in _split_env_paths(name):
+            _append_root(roots, raw)
+    for state in _configured_state_roots():
+        for sub in ("media", "capture", "delivery"):
+            _append_root(roots, state / sub)
+    for raw in (
+        "/tmp/nora", "/tmp/observations", "/tmp/monitors", "/opt/nora/monitors",
+    ):
+        _append_root(roots, raw)
+    tmp = tempfile.gettempdir()
+    for name in ("nora", "observations", "monitors"):
+        _append_root(roots, Path(tmp) / name)
+    if candidate is not None:
+        workspace_root, _anchor = _workspace_media_match(candidate)
+        if workspace_root is not None:
+            _append_root(roots, workspace_root)
+    return roots
+
+
+def _workspace_media_match(candidate):
+    if not isinstance(candidate, (str, os.PathLike)):
+        return None, None
+    text = os.fspath(candidate)
+    if not text or "\x00" in text:
+        return None, None
+    try:
+        real = _real_path(text)
+    except (OSError, ValueError):
+        return None, None
+    for workspace in _configured_workspace_roots():
+        if not _is_within(real, workspace):
+            continue
+        try:
+            relative = real.relative_to(workspace)
+        except ValueError:
+            continue
+        for index, part in enumerate(relative.parts[:-1]):
+            if part in WORKSPACE_MEDIA_DIRS:
+                return workspace.joinpath(*relative.parts[:index + 1]), workspace
+    return None, None
+
+
+def _register_trusted_root(value):
+    root = _real_path(value)
+    if root not in _EXTRA_TRUSTED_ROOTS:
+        _EXTRA_TRUSTED_ROOTS.append(root)
+    return root
+
+
+def _unsafe_outbox_roots():
+    roots = set()
 
     def add(value):
         if not value:
             return
-        root = _real_path(value)
-        if root not in roots:
-            roots.append(root)
+        try:
+            roots.add(_real_path(value))
+        except (OSError, ValueError):
+            return
 
-    add(os.environ.get("PICOCLAW_OUTBOX") or "/tmp/picoclaw_outbox")
+    for value in (
+        "/", "/bin", "/boot", "/dev", "/etc", "/home", "/Library", "/lib",
+        "/lib64", "/opt", "/private", "/root", "/sbin", "/System", "/tmp",
+        "/usr", "/var", "/Users",
+    ):
+        add(value)
+    add(tempfile.gettempdir())
+    add(os.environ.get("HOME"))
+    picoclaw_home = os.environ.get("PICOCLAW_HOME") or "/root/.picoclaw"
+    add(picoclaw_home)
+    add("/root/.picoclaw")
+    add(Path(picoclaw_home) / "workspace")
+    add("/root/.picoclaw/workspace")
     for key in ("NORA_STATE_DIR", "SKILL_STATE_DIR", "PICOCLAW_STATE_DIR"):
         add(os.environ.get(key))
-    home = os.environ.get("PICOCLAW_HOME") or "/root/.picoclaw"
-    add(Path(home) / "workspace" / "proactive_field")
-    add("/root/.picoclaw/workspace/proactive_field")
+    add("/opt/nora")
     add("/opt/nora/state")
+    add(Path(__file__).resolve().parents[1])
     return roots
+
+
+def _resolve_outbox_root(value):
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError("outbox must be a non-empty path")
+    if "\x00" in value:
+        raise RuntimeError("outbox contains an invalid character")
+    raw = Path(os.path.expanduser(value.strip()))
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    raw_text = os.path.abspath(str(raw))
+    try:
+        info = os.lstat(raw_text)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"outbox missing: {value}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"outbox cannot be inspected: {value}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise RuntimeError(f"outbox must not be a symlink: {value}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"outbox is not a directory: {value}")
+    if info.st_uid != os.geteuid():
+        raise RuntimeError(f"outbox must be owned by the current user: {value}")
+    if info.st_mode & 0o022:
+        raise RuntimeError(f"outbox must not be group/world writable: {value}")
+    real = _real_path(raw_text)
+    if real in _unsafe_outbox_roots():
+        raise RuntimeError(f"outbox must not be a shared or special directory: {value}")
+    return real
 
 
 def _validate_path_text(value, label):
@@ -134,15 +323,54 @@ def _trusted_path(value, roots, label, require_exists=False, require_regular=Tru
 
 
 def _delivery_roots(source_path=None):
-    # Trusted roots come only from configured environment/state/outbox paths
+    # Database roots come only from configured environment/state/outbox paths
     # and the directory of the outbox file being read; payload fields never
     # extend them.
     roots = list(_configured_trusted_roots())
     if source_path is not None:
         root = _real_path(Path(os.path.abspath(str(source_path))).parent)
-        if root not in roots:
+        if root not in _unsafe_outbox_roots() and root not in roots:
             roots.append(root)
     return roots
+
+
+def _trusted_json_path(value, roots, label, require_exists=False):
+    real = _trusted_path(
+        value, roots, label, require_exists=require_exists, require_regular=True,
+    )
+    if Path(real).suffix.lower() != DELIVERY_JSON_SUFFIX:
+        raise RuntimeError(f"{label} must be a JSON file: {value}")
+    return real
+
+
+def _validated_proposal_db(value, roots):
+    database = _trusted_path(
+        value, roots, "delivery.proposal_db", require_exists=True, require_regular=True,
+    )
+    if (
+        database.name.startswith(".")
+        or database.suffix.lower() not in PROPOSAL_DB_SUFFIXES
+    ):
+        raise RuntimeError(
+            f"delivery.proposal_db must be a database file (.db/.sqlite): {value}"
+        )
+    try:
+        info = os.lstat(database)
+    except OSError as exc:
+        raise RuntimeError(f"delivery.proposal_db cannot be inspected: {value}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"delivery.proposal_db must be a regular file: {value}")
+    return database
+
+
+def _delivery_proposal_id(payload):
+    delivery = payload.get("delivery")
+    if not isinstance(delivery, dict):
+        return None
+    proposal_id = delivery.get("proposal_id")
+    if isinstance(proposal_id, bool) or not isinstance(proposal_id, int):
+        return None
+    return proposal_id
 
 
 def _validate_delivery(payload, source_path=None):
@@ -159,18 +387,19 @@ def _validate_delivery(payload, source_path=None):
     expires_at = delivery.get("expires_at")
     if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
         raise RuntimeError("payload delivery.expires_at must be a number")
-    roots = _delivery_roots(source_path)
-    durable = _trusted_path(
-        delivery.get("durable_path"), roots, "delivery.durable_path", require_exists=False,
+    database = _validated_proposal_db(
+        delivery.get("proposal_db"), _delivery_roots(source_path),
     )
-    database = _trusted_path(
-        delivery.get("proposal_db"), roots, "delivery.proposal_db", require_exists=True,
+    json_roots = _delivery_json_roots(source_path)
+    durable = _trusted_json_path(
+        delivery.get("durable_path"), json_roots, "delivery.durable_path",
+        require_exists=False,
     )
     dispatch = delivery.get("dispatch_path")
     dispatch_text = None
     if dispatch is not None:
-        dispatch_text = str(_trusted_path(
-            dispatch, roots, "delivery.dispatch_path", require_exists=False,
+        dispatch_text = str(_trusted_json_path(
+            dispatch, json_roots, "delivery.dispatch_path", require_exists=False,
         ))
     return {
         "durable_path": str(durable),
@@ -291,6 +520,41 @@ def split_recipient_values(value):
     return [part for part in re.split(r"[\s,;]+", str(value).strip()) if part]
 
 
+def _normalize_chat_ids(value, label="recipient_chat_ids"):
+    if value is None:
+        return []
+    if isinstance(value, bool):
+        raise RuntimeError(f"{label} must be a chat id or a list of chat ids")
+    if isinstance(value, int):
+        values = [str(value)]
+    elif isinstance(value, str):
+        values = split_recipient_values(value)
+    elif isinstance(value, (list, tuple)):
+        values = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                raise RuntimeError(f"{label} must be a list of chat ids")
+            values.extend(split_recipient_values(item))
+    else:
+        raise RuntimeError(f"{label} must be a chat id or a list of chat ids")
+    normalized = []
+    seen = set()
+    for item in values:
+        text = str(item).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        normalized.append(text)
+    return normalized
+
+
+def _safe_chat_ids(value):
+    try:
+        return _normalize_chat_ids(value)
+    except RuntimeError:
+        return []
+
+
 def telegram_channel_configs(config):
     configs = []
     for key in ("channel_list", "channels"):
@@ -368,7 +632,25 @@ def person_chat_id():
 
 
 def audience_of(payload):
-    return payload.get("audience") or (payload.get("meta") or {}).get("audience") or ""
+    values = []
+    if payload.get("audience") is not None:
+        values.append(payload.get("audience"))
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    if meta.get("audience") is not None:
+        values.append(meta.get("audience"))
+    normalized = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise RuntimeError("audience must be 'person' or 'broadcast'")
+        value = value.strip().lower()
+        if not value:
+            continue
+        if value not in {"person", "broadcast"}:
+            raise RuntimeError(f"unsupported audience: {value!r}")
+        normalized.add(value)
+    if len(normalized) > 1:
+        raise RuntimeError("conflicting audience markers in payload and meta")
+    return next(iter(normalized), "")
 
 
 def recipients_for(payload, recipients):
@@ -495,11 +777,12 @@ def load_payload(path):
 
 
 def save_payload(path, payload):
-    delivery = _validate_delivery(payload)
+    source = os.path.abspath(str(path))
+    delivery = _validate_delivery(payload, source_path=source)
     destinations = []
     if delivery:
         destinations.append(delivery["durable_path"])
-    destinations.append(os.path.abspath(str(path)))
+    destinations.append(source)
     unique = []
     seen = set()
     for destination in destinations:
@@ -542,12 +825,22 @@ def delivery_lock(path):
             os.close(descriptor)
 
 
-def proposal_delivery_current(payload):
-    delivery = _validate_delivery(payload)
+def _open_proposal_db(delivery):
+    database = Path(delivery["proposal_db"]).as_uri() + "?mode=rw"
+    connection = sqlite3.connect(database, uri=True, timeout=30)
+    try:
+        connection.execute("PRAGMA busy_timeout=30000")
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def proposal_delivery_current(payload, source_path=None):
+    delivery = _validate_delivery(payload, source_path=source_path)
     if not delivery:
         return True
-    database = Path(delivery["proposal_db"]).as_uri() + "?mode=rw"
-    with sqlite3.connect(database, uri=True) as connection:
+    with closing(_open_proposal_db(delivery)) as connection:
         row = connection.execute(
             "SELECT status, outbox_path FROM proposals WHERE id=?",
             (delivery["proposal_id"],),
@@ -555,29 +848,38 @@ def proposal_delivery_current(payload):
     return bool(row and row[0] == "pending" and row[1] == delivery["durable_path"])
 
 
-def reconcile_proposal_receipt(payload):
-    delivery = _validate_delivery(payload)
+def reconcile_proposal_receipt(payload, source_path=None):
+    delivery = _validate_delivery(payload, source_path=source_path)
     if not delivery:
         return
     status = payload.get("status")
-    recipients = payload.get("recipient_chat_ids") or []
-    delivered = set(payload.get("delivered_chat_ids") or [])
-    complete = status == "sent" and bool(recipients) and set(recipients) <= delivered
+    recipients = set(_safe_chat_ids(payload.get("recipient_chat_ids")))
+    delivered = set(_safe_chat_ids(payload.get("delivered_chat_ids")))
+    complete = status == "sent" and bool(recipients) and recipients <= delivered
     now = dt.datetime.now(dt.timezone.utc).isoformat()
-    database = Path(delivery["proposal_db"]).as_uri() + "?mode=rw"
-    with sqlite3.connect(database, uri=True) as connection:
+    with closing(_open_proposal_db(delivery)) as connection, connection:
         connection.execute("PRAGMA synchronous=FULL")
         if complete:
             connection.execute(
-                "UPDATE proposals SET delivery_status='delivered', delivered_at=?, notified_at=?, "
-                "status=CASE WHEN requires_confirmation=1 THEN 'notified' ELSE 'completed' END, "
-                "updated_at=? WHERE id=? AND outbox_path=? AND status='pending'",
+                "UPDATE proposals SET "
+                "delivery_status=CASE WHEN status='deferred' AND COALESCE(delivery_status,'')='deferred' "
+                "THEN delivery_status ELSE 'delivered' END, "
+                "delivered_at=COALESCE(delivered_at, ?), notified_at=COALESCE(notified_at, ?), "
+                "status=CASE WHEN status='pending' THEN "
+                "CASE WHEN requires_confirmation=1 THEN 'notified' ELSE 'completed' END "
+                "ELSE status END, updated_at=? "
+                "WHERE id=? AND outbox_path=? "
+                "AND status IN ('pending','notified','accepted','rejected','deferred','corrected') "
+                "AND COALESCE(delivery_status,'')<>'delivered'",
                 (now, now, now, delivery["proposal_id"], delivery["durable_path"]),
             )
         elif status != "sent":
             connection.execute(
                 "UPDATE proposals SET delivery_status=?, updated_at=? "
-                "WHERE id=? AND outbox_path=? AND status='pending' AND delivery_status<>?",
+                "WHERE id=? AND outbox_path=? "
+                "AND status IN ('pending','notified','accepted','rejected','deferred','corrected') "
+                "AND COALESCE(delivery_status,'') NOT IN ('delivered','deferred') "
+                "AND COALESCE(delivery_status,'')<>?",
                 (status, now, delivery["proposal_id"], delivery["durable_path"], status),
             )
 
@@ -608,8 +910,8 @@ def delivery_retry_status(payload):
     parts_by_chat = payload.get("telegram_parts_by_chat")
     if not isinstance(parts_by_chat, dict):
         parts_by_chat = {}
-    recipients = {str(item) for item in payload.get("recipient_chat_ids") or []}
-    delivered = {str(item) for item in payload.get("delivered_chat_ids") or []}
+    recipients = set(_safe_chat_ids(payload.get("recipient_chat_ids")))
+    delivered = set(_safe_chat_ids(payload.get("delivered_chat_ids")))
     if recipients:
         outstanding = recipients - delivered
         retryable = any(
@@ -642,8 +944,53 @@ def delivery_retry_status(payload):
     return "pending"
 
 
-def _validated_media_path(path, roots, label="media path"):
+def _reject_sensitive_media(real, label, raw):
+    name = Path(real).name
+    lowered = name.lower()
+    if not lowered or lowered.startswith(".") or lowered in SENSITIVE_MEDIA_NAMES:
+        raise RuntimeError(f"{label} must not be a hidden or sensitive file: {raw}")
+    parts = lowered.split(".")
+    forbidden = [
+        f".{part}" for part in parts[1:] if f".{part}" in SENSITIVE_MEDIA_SUFFIXES
+    ]
+    if forbidden:
+        raise RuntimeError(
+            f"{label} has a forbidden file type ({forbidden[-1]}): {raw}"
+        )
+
+
+def _reject_cross_proposal_media(real, proposal_id, label):
+    target = Path(real)
+    for state in _configured_state_roots():
+        delivery_root = _real_path(state / "delivery")
+        if not _is_within(target, delivery_root):
+            continue
+        try:
+            relative = target.relative_to(delivery_root)
+        except ValueError:
+            continue
+        first = relative.parts[0] if relative.parts else ""
+        prefix = f"proposal_{proposal_id}" if proposal_id is not None else None
+        if prefix and (first == prefix or first.startswith(prefix + "_")):
+            return
+        if proposal_id is None:
+            raise RuntimeError(
+                f"{label} is inside a proposal delivery directory without a delivery: {real}"
+            )
+        raise RuntimeError(f"{label} belongs to a different proposal: {real}")
+
+
+def _validated_media_path(path, roots, label="media path", proposal_id=None):
     real = _trusted_path(path, roots, label, require_exists=True, require_regular=True)
+    workspace_root, workspace_anchor = _workspace_media_match(path)
+    if (
+        workspace_root is not None
+        and workspace_anchor is not None
+        and _is_within(real, workspace_root)
+    ):
+        _reject_symlink_components(_validate_path_text(path, label), workspace_anchor, label)
+    _reject_sensitive_media(real, label, path)
+    _reject_cross_proposal_media(real, proposal_id, label)
     try:
         info = os.lstat(real)
     except OSError as exc:
@@ -674,7 +1021,7 @@ def delivery_part(path, token, chat_id, part, method, fields, files, timeout):
         return previous["result"]
     if previous.get("status") in HELD_PART_STATES:
         raise RuntimeError("delivery part requires review; it will not be resent automatically")
-    if payload.get("delivery") and not proposal_delivery_current(payload):
+    if payload.get("delivery") and not proposal_delivery_current(payload, source_path=path):
         raise RuntimeError("proposal is no longer pending")
     chat_receipts[part] = {"status": "inflight", "method": method}
     save_payload(path, payload)
@@ -712,6 +1059,10 @@ def delivery_part(path, token, chat_id, part, method, fields, files, timeout):
 
 def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=True):
     payload = load_payload(path)
+    if audience_of(payload) == PERSON:
+        person = person_chat_id()
+        if not person or str(chat_id).strip() != person:
+            raise RuntimeError("this message is for the person's own chat, and cannot be sent elsewhere")
     if payload.get("delivery") and save_status and not dry_run:
         return send_payload_to_recipients(path, token, [chat_id], timeout=timeout)
     telegram = payload.get("telegram") or {}
@@ -725,7 +1076,16 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
         text_after_photo = payload.get("text_after_photo") or ""
     else:
         text_after_photo = ""
-    roots = _delivery_roots(source_path=path)
+    proposal_id = _delivery_proposal_id(payload)
+
+    def validate_media(value, label):
+        return _validated_media_path(
+            value,
+            _approved_media_roots(source_path=path, candidate=value),
+            label,
+            proposal_id=proposal_id,
+        )
+
     results = []
 
     if method == "sendMediaGroup" and media:
@@ -734,7 +1094,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
             item_path = item.get("path") if isinstance(item, dict) else str(item)
             if not item_path:
                 continue
-            usable.append((item, str(_validated_media_path(item_path, roots, "media item path"))))
+            usable.append((item, validate_media(item_path, "media item path")))
         if not usable:
             raise RuntimeError(f"{path}: sendMediaGroup requested but no usable media paths are present")
         groups = [
@@ -747,17 +1107,27 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
             files = {}
             for index, (item, item_path) in enumerate(group_items):
                 attach_name = f"photo{index}"
+                item_type = item.get("type") if isinstance(item, dict) else None
+                if not isinstance(item_type, str):
+                    item_type = ""
+                item_type = item_type.strip().lower()
+                if item_type not in MEDIA_GROUP_TYPES:
+                    item_type = "photo"
                 media_item = {
-                    "type": "photo",
+                    "type": item_type,
                     "media": f"attach://{attach_name}",
                 }
                 item_caption = item.get("caption") if isinstance(item, dict) else ""
-                if index == 0:
-                    chosen_caption = (caption or item_caption) if group_index == 1 else item_caption
-                    if chosen_caption:
-                        media_item["caption"] = chosen_caption
-                        if telegram.get("parse_mode"):
-                            media_item["parse_mode"] = telegram["parse_mode"]
+                if not isinstance(item_caption, str):
+                    item_caption = ""
+                if group_index == 1 and index == 0:
+                    chosen_caption = caption or item_caption
+                else:
+                    chosen_caption = item_caption
+                if chosen_caption:
+                    media_item["caption"] = chosen_caption
+                    if telegram.get("parse_mode"):
+                        media_item["parse_mode"] = telegram["parse_mode"]
                 group.append(media_item)
                 files[attach_name] = item_path
             fields = {"chat_id": chat_id, "media": json.dumps(group)}
@@ -783,7 +1153,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
     elif method == "sendPhoto":
         if not photo:
             raise RuntimeError(f"{path}: sendPhoto requested but no photo path is present")
-        photo_path = _validated_media_path(photo, roots, "photo path")
+        photo_path = validate_media(photo, "photo path")
         fields = {"chat_id": chat_id, "caption": caption}
         if telegram.get("parse_mode"):
             fields["parse_mode"] = telegram["parse_mode"]
@@ -830,42 +1200,55 @@ def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=9
     with delivery_lock(path):
         payload = load_payload(path)
         if payload.get("status") == "sent":
-            reconcile_proposal_receipt(payload)
+            reconcile_proposal_receipt(payload, source_path=path)
             return payload
         if payload.get("status") != "pending" or not delivery_due(payload):
             return payload
         if payload.get("delivery"):
-            if not proposal_delivery_current(payload):
+            if not proposal_delivery_current(payload, source_path=path):
                 payload["status"] = "cancelled"
             elif time.time() >= float(payload["delivery"]["expires_at"]):
                 payload["status"] = "expired"
             if payload["status"] != "pending":
                 save_payload(path, payload)
-                reconcile_proposal_receipt(payload)
+                reconcile_proposal_receipt(payload, source_path=path)
                 return payload
         try:
             result = _send_payload_to_recipients(path, token, recipients, False, timeout)
         except Exception as exc:
             record_send_error(path, None, exc)
             raise
-        reconcile_proposal_receipt(result)
+        reconcile_proposal_receipt(result, source_path=path)
         return result
 
 
 def _send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=90):
     payload = load_payload(path)
-    if audience_of(payload) == PERSON:
-        recipients = recipients_for(payload, recipients)
-        if not recipients:
+    audience = audience_of(payload)
+    stored_recipients = _normalize_chat_ids(payload.get("recipient_chat_ids"))
+    if audience == PERSON:
+        person = person_chat_id()
+        if not person:
             raise RuntimeError("this message is for the person's own chat, and none is set on this device")
-    if not payload.get("recipient_chat_ids"):
+        if stored_recipients and stored_recipients != [person]:
+            raise RuntimeError(
+                "this message is for the person's own chat, but the payload lists other recipients"
+            )
+        recipients = [person]
+        if payload.get("recipient_chat_ids") != recipients:
+            payload["recipient_chat_ids"] = recipients
+            if not dry_run:
+                save_payload(path, payload)
+    elif stored_recipients:
+        recipients = stored_recipients
+    else:
+        recipients = _normalize_chat_ids(recipients, "recipients")
         if not recipients:
             raise RuntimeError("no Telegram recipients configured")
-        payload["recipient_chat_ids"] = list(dict.fromkeys(str(item) for item in recipients))
+        payload["recipient_chat_ids"] = recipients
         if not dry_run:
             save_payload(path, payload)
-    recipients = payload["recipient_chat_ids"]
-    delivered = {str(value) for value in payload.get("delivered_chat_ids") or []}
+    delivered = set(_safe_chat_ids(payload.get("delivered_chat_ids")))
     delivery_results = list(payload.get("telegram_results_by_chat") or [])
     attempted = []
     failures = []
@@ -936,7 +1319,7 @@ def record_send_error(path, payload, error):
     )
     payload["status"] = delivery_retry_status(payload)
     save_payload(path, payload)
-    reconcile_proposal_receipt(payload)
+    reconcile_proposal_receipt(payload, source_path=path)
 
 
 def payload_created_timestamp(path, payload):
@@ -969,16 +1352,25 @@ def skip_stale_pending(outbox, max_age_hours, dry_run=False):
     return skipped
 
 
-def iter_pending(outbox):
-    names = sorted(
-        (name for name in os.listdir(outbox) if name.endswith(".json")),
-        key=lambda name: os.path.getmtime(os.path.join(outbox, name)),
-        reverse=True,
-    )
-    for name in names:
+def _outbox_json_paths(outbox):
+    entries = []
+    for name in os.listdir(outbox):
         if not name.endswith(".json"):
             continue
         path = os.path.join(outbox, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            continue
+        entries.append((path, info.st_mtime))
+    entries.sort(key=lambda item: item[1], reverse=True)
+    return [path for path, _mtime in entries]
+
+
+def iter_pending(outbox):
+    for path in _outbox_json_paths(outbox):
         try:
             payload = load_payload(path)
         except Exception:
@@ -989,12 +1381,7 @@ def iter_pending(outbox):
 
 def pending_payloads(outbox, due_only=False):
     rows = []
-    for name in sorted(
-        (name for name in os.listdir(outbox) if name.endswith(".json")),
-        key=lambda name: os.path.getmtime(os.path.join(outbox, name)),
-        reverse=True,
-    ):
-        path = os.path.join(outbox, name)
+    for path in _outbox_json_paths(outbox):
         try:
             payload = load_payload(path)
         except Exception:
@@ -1020,7 +1407,7 @@ def mark_skipped_by_gateway(path, payload, reason):
         payload["status"] = "expired" if payload.get("delivery") else "skipped_by_gateway"
         payload["gateway_reason"] = reason
         save_payload(path, payload)
-        reconcile_proposal_receipt(payload)
+        reconcile_proposal_receipt(payload, source_path=path)
 
 
 def select_gateway_batch(outbox):
@@ -1114,14 +1501,16 @@ def main():
         include_allow_from=include_allow_from,
     )
 
-    if not os.path.isdir(args.outbox):
-        print(json.dumps({"ok": False, "error": f"outbox missing: {args.outbox}"}))
-        return 1
-    if os.path.islink(args.outbox):
-        print(json.dumps({"ok": False, "error": f"outbox must not be a symlink: {args.outbox}"}))
-        return 1
     try:
-        os.chmod(args.outbox, PRIVATE_DIR_MODE)
+        outbox_root = _resolve_outbox_root(args.outbox)
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    _EXTRA_TRUSTED_ROOTS.clear()
+    _register_trusted_root(outbox_root)
+    args.outbox = str(outbox_root)
+    try:
+        os.chmod(outbox_root, PRIVATE_DIR_MODE)
     except OSError:
         pass
     if not recipients:

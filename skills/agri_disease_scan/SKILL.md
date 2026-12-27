@@ -31,4 +31,10 @@ Uses a specialized NPU model to detect common vine diseases (e.g., Mildew, Botry
 
 Payloads are built with a JSON encoder; invalid thresholds, a missing
 `run_yolo` skill or an underlying `run_yolo` failure exit nonzero.
+`SKILL_MODEL_PATH` must resolve under configured model roots
+(`/root/models`, `/root/libs_patch`, `/root/cvitek-tdl-sdk-sg200x/cvimodel`,
+`NORA_MODEL_DIRS`, or configured media roots) and `SKILL_IMAGE_PATH` under
+configured media roots or the legacy capture files; both must be existing
+regular files, and traversal/symlink escapes and option-like values are
+rejected before the payload is sent to `run_yolo`.
 Early detection of outbreaks in vineyards, allowing for targeted treatment instead of blanket spraying.

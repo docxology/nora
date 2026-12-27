@@ -36,13 +36,33 @@ sys.path.insert(0, str(HERE))
 import controller  # noqa: E402
 import reader  # noqa: E402
 
-DEFAULTS = {
-    "root": "/",
-    "skills_dir": os.environ.get("NORA_SKILLS_DIR") or str(HERE.parent),
-    "state_dir": os.environ.get("NORA_EQUIPMENT_DIR") or "/root/.picoclaw/workspace/equipment",
-    "journal_dir": (os.environ.get("NORA_JOURNAL_DIRS") or "/tmp/monitors").split(",")[0],
-}
-DEFAULT_TRUSTED_DIRS = ("/root/.picoclaw/workspace", "/tmp/monitors")
+def _split_dirs(value):
+    parts = []
+    for chunk in str(value or "").split(","):
+        parts.extend(chunk.split(os.pathsep))
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _equipment_defaults():
+    journal_dirs = _split_dirs(os.environ.get("NORA_JOURNAL_DIRS")) or ["/tmp/monitors"]
+    equipment_dir = (os.environ.get("NORA_EQUIPMENT_DIR") or "").strip()
+    state_root = (os.environ.get("NORA_STATE_DIR") or "").strip()
+    if equipment_dir:
+        state_dir = equipment_dir
+    elif state_root:
+        state_dir = os.path.join(state_root, "equipment")
+    else:
+        state_dir = "/tmp/nora/equipment"
+    return {
+        "root": "/",
+        "skills_dir": (os.environ.get("NORA_SKILLS_DIR") or "").strip() or str(HERE.parent),
+        "state_dir": state_dir,
+        "journal_dir": journal_dirs[0],
+    }
+
+
+DEFAULTS = _equipment_defaults()
+DEFAULT_TRUSTED_DIRS = ("/root/.picoclaw/workspace", "/tmp/monitors", "/tmp/nora", str(HERE.parent))
 BAUDS = (115200, 9600, 57600, 38400, 19200)
 FORMS = ("json", "named", "columns")
 # A reading outside these limits means that the way of reading is wrong.
@@ -84,14 +104,12 @@ def trusted_roots():
         "NORA_TRUSTED_ROOTS",
     ):
         value = os.environ.get(var) or ""
-        parts = value.split(os.pathsep) if var == "NORA_TRUSTED_ROOTS" else value.split(",")
-        roots.extend(part.strip() for part in parts if part.strip())
+        roots.extend(_split_dirs(value))
     roots.extend(DEFAULT_TRUSTED_DIRS)
-    roots.append(os.path.join(tempfile.gettempdir(), "nora"))
     return roots
 
 
-def check_path(raw, roots, label):
+def _absolute_path(raw, label):
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise ValueError(f"{label} is required")
     candidate = Path(raw)
@@ -99,53 +117,130 @@ def check_path(raw, roots, label):
         candidate = Path.cwd() / candidate
     if ".." in candidate.parts:
         raise ValueError(f"{label} must not contain '..'")
+    return candidate
+
+
+def _reject_symlink_components(candidate, real_root, label):
+    parts = candidate.parts
+    if not parts:
+        return
+    current = Path(parts[0])
+    for part in parts[1:]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"{label} could not be checked for symlinks: {exc}") from exc
+        if not stat.S_ISLNK(info.st_mode):
+            continue
+        try:
+            parent_real = Path(os.path.realpath(current.parent))
+            target_real = Path(os.path.realpath(current))
+        except OSError as exc:
+            raise ValueError(f"{label} could not be checked for symlinks: {exc}") from exc
+        parent_inside = parent_real == real_root or real_root in parent_real.parents
+        target_inside = target_real == real_root or real_root in target_real.parents
+        allowed_ancestor_alias = target_real in real_root.parents and not parent_inside
+        if parent_inside or target_inside or not allowed_ancestor_alias:
+            raise ValueError(f"{label} must not contain symlinks")
+
+
+def check_path(raw, roots, label):
+    candidate = _absolute_path(raw, label)
     if os.path.islink(candidate):
         raise ValueError(f"{label} must not be a symlink")
-    resolved = candidate.resolve(strict=False)
-    real_roots = [Path(root).resolve(strict=False) for root in roots]
-    matched = False
-    for root, real_root in zip(roots, real_roots):
+    try:
+        resolved = Path(os.path.realpath(candidate))
+    except OSError as exc:
+        raise ValueError(f"{label} is not accessible: {exc}") from exc
+    matched_root = None
+    for root in roots:
+        if not isinstance(root, str) or not root.strip():
+            continue
+        root_path = Path(root)
+        if not root_path.is_absolute():
+            root_path = Path.cwd() / root_path
+        if ".." in root_path.parts:
+            continue
+        real_root = Path(os.path.realpath(root_path))
         if resolved == real_root or real_root in resolved.parents:
-            matched = True
-            root_path = Path(root)
-            if root_path.is_absolute() and (
-                candidate == root_path or root_path in candidate.parents
-            ):
-                current = candidate
-                while current != root_path and root_path in current.parents:
-                    if os.path.islink(current):
-                        raise ValueError(f"{label} must not contain symlinks")
-                    current = current.parent
+            matched_root = real_root
             break
-    if not matched:
+    if matched_root is None:
         raise ValueError(f"{label} is outside the trusted roots")
+    _reject_symlink_components(candidate, matched_root, label)
     return resolved
 
 
 def ensure_dir(raw, roots, label):
     target = check_path(raw, roots, label)
-    if os.path.lexists(target):
-        info = os.lstat(target)
+    pending = []
+    current = target
+    while not os.path.lexists(current) and current != current.parent:
+        pending.append(current)
+        current = current.parent
+    try:
+        info = os.lstat(current)
+    except OSError as exc:
+        raise ValueError(f"{label} parent is not accessible: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{label} parent must be a real directory")
+    for directory in reversed(pending):
+        try:
+            os.mkdir(directory, mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise ValueError(f"{label} could not be created: {exc}") from exc
+        info = os.lstat(directory)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise ValueError(f"{label} must be a real directory")
-        return target
-    parent = target.parent
-    while not os.path.lexists(parent) and parent != parent.parent:
-        parent = parent.parent
-    if os.path.islink(parent):
-        parent = parent.resolve()
-    if not parent.is_dir():
-        raise ValueError(f"{label} parent must be a real directory")
-    target.mkdir(parents=True, mode=0o700)
+    if not os.path.lexists(target):
+        raise ValueError(f"{label} could not be created")
     info = os.lstat(target)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"{label} must be a real directory")
     return target
 
 
+def _simulation_root(raw_root):
+    if not isinstance(raw_root, str) or not raw_root.strip() or raw_root == "/":
+        return None
+    try:
+        candidate = _absolute_path(raw_root, "root")
+    except ValueError:
+        return None
+    try:
+        info = os.lstat(candidate)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+        resolved = Path(os.path.realpath(candidate))
+        temp_root = Path(os.path.realpath("/tmp"))
+    except OSError:
+        return None
+    if resolved.parent != temp_root or not resolved.name.startswith("nora"):
+        return None
+    try:
+        _reject_symlink_components(candidate, resolved, "root")
+    except ValueError:
+        return None
+    return candidate
+
+
+def _allow_unsandboxed_candidates():
+    return os.environ.get("NORA_LEARN_ALLOW_UNSANDBOXED", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def checked_params(params):
     roots = trusted_roots()
     result = dict(params)
+    simulation = _simulation_root(result.get("root"))
+    if simulation is not None:
+        roots.append(str(simulation))
     for key in ("skills_dir", "state_dir", "journal_dir"):
         result[key] = str(ensure_dir(result.get(key), roots, key))
     root = str(result.get("root") or "/")
@@ -660,10 +755,7 @@ def _chown_tree(root, uid, gid):
 
 
 def _candidate_test_parent(name, identity):
-    if identity is None:
-        bases = (tempfile.gettempdir(),)
-    else:
-        bases = ("/tmp", tempfile.gettempdir())
+    bases = ("/tmp",)
     for base in bases:
         try:
             parent = Path(tempfile.mkdtemp(prefix=f"nora-learn-{name}-", dir=base))
@@ -808,6 +900,18 @@ def learn_candidate(params):
                 result = {"passed": False, "channels": {}, "problems": [problem]}
             else:
                 identity = controller.unprivileged_identity()
+                simulation = _simulation_root(params.get("root"))
+                if identity is None and simulation is None and not _allow_unsandboxed_candidates():
+                    result = {
+                        "passed": False,
+                        "channels": {},
+                        "problems": [
+                            "candidate sandbox requires UID separation; run as root with an "
+                            "unprivileged account, use a /tmp/nora simulation root, or "
+                            "explicitly set NORA_LEARN_ALLOW_UNSANDBOXED=1 for trusted drafts"
+                        ],
+                    }
+            if result is None:
                 test_parent = _candidate_test_parent(name, identity)
                 test_skills = test_parent / "skills"
                 test_skills.mkdir(mode=0o700)
@@ -826,9 +930,10 @@ def learn_candidate(params):
                     "memory_bytes": CANDIDATE_MEMORY_BYTES,
                     "fsize_bytes": CANDIDATE_FSIZE_BYTES,
                     "output_limit": CANDIDATE_OUTPUT_LIMIT,
+                    "max_processes": 64,
                 }
                 if identity is not None:
-                    sandbox.update({"uid": identity[0], "gid": identity[1], "max_processes": 64})
+                    sandbox.update({"uid": identity[0], "gid": identity[1]})
                 test_baseline = _tree_state(test_skill)
 
                 def take():
@@ -1256,8 +1361,8 @@ def main():
         raw_params = json.loads(text) if text else {}
         if not isinstance(raw_params, dict):
             raise ValueError("parameters must be a JSON object")
-        params = {**DEFAULTS, **{key: value for key, value in raw_params.items()
-                                 if value not in (None, "")}}
+        params = {**_equipment_defaults(), **{key: value for key, value in raw_params.items()
+                                              if value not in (None, "")}}
         params = checked_params(params)
         mode = str(params.get("mode") or "find")
         if mode == "find":

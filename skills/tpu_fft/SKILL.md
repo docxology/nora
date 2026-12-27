@@ -26,12 +26,17 @@ or build recipe is shipped. Until an operator installs an executable
 with a `message` and exits nonzero instead of failing ambiguously.
 
 ### Inputs
-*   `SKILL_INPUT_FILE`: Path to raw signal data (Default: /tmp/signal.raw)
-*   `SKILL_N`: FFT size (Default: 1024), positive integer
+*   `SKILL_INPUT_FILE`: Path to raw signal data (Default: /tmp/signal.raw).
+    Must be an absolute ASCII path under configured media roots or the exact
+    legacy signal/capture files; traversal, symlink escapes and option-like
+    values are rejected.
+*   `SKILL_N`: FFT size (Default: 1024), positive ASCII integer (`[0-9]+`).
 
-When a `native_fft` binary is installed, inputs are validated (N positive
-integer, input file readable), its exit status is checked, and non-JSON output
-is reported as an error with a nonzero exit code.
+When a `native_fft` binary is installed, inputs are validated (positive ASCII N,
+confined readable input file), its exit status is checked, and non-JSON output
+is reported as an error with a nonzero exit code. The binary is invoked with a
+safe argument vector and a timeout. When the binary is missing, the skill still
+returns the documented `status: "not_implemented"` JSON with a nonzero exit.
 
 ### Use Case
 Audio spectrum analysis, motor vibration monitoring, or real-time signal filtering.

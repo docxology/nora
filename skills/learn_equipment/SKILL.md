@@ -72,9 +72,12 @@ use that address. Then:
    installed. After eight failed drafts, ask a person to look at the device.
 
 The draft is copied to a read-only snapshot and validated before it is run.
-Symlinks and special files are refused. If any file in the snapshot changes
-while it is being tested, the draft is rejected and the changed code is never
-installed; the validated snapshot is installed atomically instead.
+Symlinks, special files, `__pycache__` and bytecode caches are refused. If any
+file in the snapshot changes while it is being tested, the draft is rejected
+and the changed code is never installed; the validated snapshot is installed
+atomically instead. The candidate runs with scrubbed environment variables,
+CPU/memory/file/process limits, a timeout, and a process scan that refuses new
+sessions or other surviving children it leaves behind.
 
 Read only. A reader that writes settings to a device belongs under `control`.
 
@@ -120,8 +123,19 @@ research engine reads.
 
 Writes are confined to the configured trusted roots: `skills_dir` is
 `NORA_SKILLS_DIR` (default beside this skill), `state_dir` is
-`NORA_EQUIPMENT_DIR` or `NORA_STATE_DIR`, and `journal_dir` is
-`NORA_JOURNAL_DIRS`. `NORA_TRUSTED_ROOTS` may add other roots (separated by the
-platform path separator). Symlinked state, journal and skill paths, and `..`
-traversal, are refused. A draft `candidate_path` may be read from anywhere, but
-it is copied into the trusted state folder before validation.
+`NORA_EQUIPMENT_DIR`, otherwise `NORA_STATE_DIR/equipment` (default
+`/tmp/nora/equipment`), and `journal_dir` is the first directory of
+`NORA_JOURNAL_DIRS` (separated by comma or the platform path separator;
+default `/tmp/monitors`). The skill folder, `/tmp/nora`, `/tmp/monitors` and
+`/root/.picoclaw/workspace` are always trusted; `NORA_TRUSTED_ROOTS` may add
+other roots. A `nora`-prefixed simulation `root` directly inside `/tmp` trusts
+only that simulation tree. Symlinked state, journal and
+skill paths, intermediate
+symlinks inside a trusted root (even across `/tmp` and `/private/tmp` aliases),
+and `..` traversal, are refused. A draft `candidate_path` may be read from
+anywhere, but it is copied into the trusted state folder before validation.
+Executing a candidate requires real privilege separation (the executor must
+run as root to drop to an unprivileged account, or the tree must be a `/tmp/nora`
+simulation root). On a non-root deployment, candidate execution fails closed
+unless the operator explicitly sets `NORA_LEARN_ALLOW_UNSANDBOXED=1` for
+trusted drafts.

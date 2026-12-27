@@ -7,10 +7,12 @@ Type=oneshot
 User=nora
 Group=nora
 WorkingDirectory=/opt/nora
-EnvironmentFile=-/opt/nora/nora.env
+# Defaults; values in /opt/nora/nora.env override these.
 Environment=NORA_STATE_DIR=/opt/nora/state
 Environment=NORA_JOURNAL_DIRS=/opt/nora/monitors
 Environment=NORA_EVIDENCE_JOURNAL=/opt/nora/state/experiments.jsonl
+# Loaded after the Environment= defaults so nora.env overrides them.
+EnvironmentFile=-/opt/nora/nora.env
 # Keep research.db in the research/ subdirectory of the shared state root.
 # The unit default matches nora.env, and an explicit --state-dir parameter
 # takes precedence over run.py's environment default.
@@ -40,6 +42,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
 MemoryDenyWriteExecute=true
+# ProtectSystem=strict leaves all other paths read-only. If NORA_STATE_DIR,
+# NORA_JOURNAL_DIRS, or NORA_EVIDENCE_JOURNAL is relocated in nora.env, add
+# those paths here too (ProtectHome=true also hides /root and /home).
 ReadWritePaths=/opt/nora/state /opt/nora/monitors
 MemoryMax=64M
 CPUQuota=50%

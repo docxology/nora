@@ -8,6 +8,7 @@ import html
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -17,6 +18,9 @@ import markdown
 
 
 REPO_URL = "https://github.com/vbaulin/nora"
+
+SITE_MARKER_NAME = ".nora-tutorial-site"
+SITE_MARKER_TEXT = "nora tutorial site v1\n"
 
 PROTECTED_OUTPUT_NAMES = {
     ".git",
@@ -77,7 +81,10 @@ def _safe_url(value: str, allow_mailto: bool = True) -> bool:
     lowered = url.lower()
     if lowered.startswith(("javascript:", "data:", "vbscript:", "file:")):
         return False
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
     scheme = parsed.scheme.lower()
     if scheme in {"http", "https"}:
         return bool(parsed.netloc)
@@ -86,7 +93,10 @@ def _safe_url(value: str, allow_mailto: bool = True) -> bool:
     if scheme:
         return False
     if url.startswith("//"):
-        return bool(urlsplit("https:" + url).netloc)
+        try:
+            return bool(urlsplit("https:" + url).netloc)
+        except ValueError:
+            return False
     return True
 
 
@@ -424,8 +434,28 @@ def validate_output(root: Path, output: Path) -> Path:
             raise ValueError(f"output is not a directory: {raw_output}")
         entries = list(raw_output.iterdir())
         if entries:
-            marker = raw_output / ".nojekyll"
-            if marker.is_symlink() or not marker.is_file():
+            marker = raw_output / SITE_MARKER_NAME
+            try:
+                marker_info = os.lstat(marker)
+            except OSError:
+                marker_info = None
+            if (
+                marker_info is None
+                or stat.S_ISLNK(marker_info.st_mode)
+                or not stat.S_ISREG(marker_info.st_mode)
+            ):
+                raise ValueError(
+                    "refusing to delete a non-empty output directory that was not built by "
+                    f"this tutorial builder: {raw_output}"
+                )
+            try:
+                marker_text = marker.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(
+                    "refusing to delete a non-empty output directory that was not built by "
+                    f"this tutorial builder: {raw_output}"
+                ) from exc
+            if marker_text != SITE_MARKER_TEXT:
                 raise ValueError(
                     "refusing to delete a non-empty output directory that was not built by "
                     f"this tutorial builder: {raw_output}"
@@ -457,6 +487,7 @@ def build(root: Path, output: Path) -> list[Path]:
         destination.write_text(render_page(pages, page), encoding="utf-8")
         written.append(destination)
     (output / ".nojekyll").write_text("", encoding="utf-8")
+    (output / SITE_MARKER_NAME).write_text(SITE_MARKER_TEXT, encoding="utf-8")
     return written
 
 

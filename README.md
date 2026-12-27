@@ -37,10 +37,11 @@ field study. Vineyard Guard is one deployed example.
 
 ## Try the Simulated Bench
 
-Python 3.9 or later on macOS or Linux is enough for the simulated bench and the
-Python research engine. The `pico/` handheld display/voice app requires
-Python 3.10 or later. The example simulates a bench with a lamp, a light meter
-and a reactor, and takes about a minute.
+Python 3.9 or later on macOS or Linux is enough for the simulated bench, the
+Python research engine, and the `pico/` gateway client modules. The supported
+LicheeRV Nano board image runs Python 3.11 (see [`pico/README.md`](pico/README.md)).
+The example simulates a bench with a lamp, a light meter and a reactor, and
+takes about a minute.
 
 ```bash
 git clone https://github.com/vbaulin/nora.git

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
@@ -11,10 +12,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -948,6 +952,21 @@ func TestMediaPathConfinement(t *testing.T) {
 	if _, err := e.validateMediaReadPath(filepath.Join(mediaDir, "linkdir", "passwd")); err == nil {
 		t.Fatal("symlinked parent escaping read roots must be rejected")
 	}
+	inside := filepath.Join(mediaDir, "inside")
+	if err := os.MkdirAll(inside, 0755); err != nil {
+		t.Fatalf("mkdir inside: %v", err)
+	}
+	if err := os.Symlink(inside, filepath.Join(mediaDir, "alias-inside")); err != nil {
+		t.Fatalf("symlink inside: %v", err)
+	}
+	if _, err := e.validateMediaWritePath(filepath.Join(mediaDir, "alias-inside", "out.jpg")); err == nil {
+		t.Fatal("symlinked parent staying inside media root must be rejected")
+	}
+	readFile := filepath.Join(inside, "file.jpg")
+	writeFile(t, readFile, "data", 0644)
+	if _, err := e.validateMediaReadPath(filepath.Join(mediaDir, "alias-inside", "file.jpg")); err == nil {
+		t.Fatal("symlinked read parent wrapping a media root file must be rejected")
+	}
 }
 
 func TestHeartbeatAndResultsSanitization(t *testing.T) {
@@ -1563,18 +1582,36 @@ func TestMCPFramingAuthAndConnectionLimit(t *testing.T) {
 	if unauthorized.Error == nil || unauthorized.Error.Code != -32001 {
 		t.Fatalf("expected unauthorized error, got %+v", unauthorized)
 	}
-	if _, err := io.WriteString(client, `{"jsonrpc":"2.0","id":2,"method":"initialize","token":"mcp-secret"}`+"\n"); err != nil {
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unauthorized MCP connection was not closed after error")
+	}
+	client.Close()
+
+	client2, server2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		e.handleMCPConnection(server2)
+	}()
+	dec2 := json.NewDecoder(client2)
+	if _, err := io.WriteString(client2, `{"jsonrpc":"2.0","id":2,"method":"initialize","token":"mcp-secret"}`+"\n"); err != nil {
 		t.Fatalf("write authorized request: %v", err)
 	}
 	var authorized MCPResponse
-	if err := dec.Decode(&authorized); err != nil {
+	if err := dec2.Decode(&authorized); err != nil {
 		t.Fatalf("decode authorized response: %v", err)
 	}
 	if authorized.Error != nil || authorized.Result == nil {
 		t.Fatalf("expected authorized response, got %+v", authorized)
 	}
-	client.Close()
-	<-done
+	client2.Close()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("authorized MCP connection did not close on client EOF")
+	}
 
 	e2 := newTestEngine(t)
 	e2.apiToken = ""
@@ -1754,5 +1791,541 @@ func TestMemoryWatchdogStopsCleanly(t *testing.T) {
 	}
 	if exceeded.Load() {
 		t.Fatal("watchdog reported excess memory for an effectively unlimited cap")
+	}
+}
+
+func TestParamBoolMatchesSkillTruthiness(t *testing.T) {
+	cases := []struct {
+		name string
+		v    interface{}
+		want bool
+	}{
+		{"bool true", true, true},
+		{"bool false", false, false},
+		{"string 1", "1", true},
+		{"string true padded", " TRUE ", true},
+		{"string yes", "yes", true},
+		{"string on", "on", true},
+		{"string 0", "0", false},
+		{"string false", "false", false},
+		{"string no", "no", false},
+		{"string off", "off", false},
+		{"string other", "capture", false},
+		{"int 1", 1, true},
+		{"int 0", 0, false},
+		{"int64 1", int64(1), true},
+		{"float64 1", float64(1), true},
+		{"float64 0", float64(0), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		if got := paramBool(map[string]interface{}{"capture": tc.v}, "capture", false); got != tc.want {
+			t.Fatalf("paramBool(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if !paramBool(map[string]interface{}{}, "capture", true) {
+		t.Fatal("missing key must use supplied default")
+	}
+}
+
+func TestYoloCaptureWriteConfinement(t *testing.T) {
+	e := newTestEngine(t)
+	mediaDir := t.TempDir()
+	t.Setenv("NORA_MEDIA_DIR", mediaDir)
+
+	stateImage := filepath.Join(e.stateDir, "shadow.jpg")
+	writeFile(t, stateImage, "data", 0644)
+	mediaFile := filepath.Join(mediaDir, "in.jpg")
+	writeFile(t, mediaFile, "data", 0644)
+
+	for _, capture := range []interface{}{true, 1, int64(1), float64(1), "1", "true", "YES", "on"} {
+		for _, skill := range []string{"run_yolo", "run_tdl_detection"} {
+			if _, err := e.sanitizeSkillMediaParams(skill, map[string]interface{}{
+				"capture":    capture,
+				"image_path": stateImage,
+			}); err == nil {
+				t.Fatalf("%s capture=%v treated image_path as read path; state dir write accepted", skill, capture)
+			}
+		}
+	}
+	if _, err := e.sanitizeSkillMediaParams("vision_state_sync", map[string]interface{}{"image_path": stateImage}); err == nil {
+		t.Fatal("vision_state_sync capture image_path must be write-validated")
+	}
+	for _, skill := range []string{"run_yolo", "run_tdl_detection"} {
+		if _, err := e.sanitizeSkillMediaParams(skill, map[string]interface{}{
+			"capture":    false,
+			"image_path": mediaFile,
+		}); err != nil {
+			t.Fatalf("%s read-only media input rejected: %v", skill, err)
+		}
+	}
+
+	missingState := filepath.Join(e.stateDir, "missing.jpg")
+	if _, err := e.validateMediaReadPath(missingState); err == nil {
+		t.Fatal("missing read path outside media write roots must be rejected")
+	}
+	if _, err := e.sanitizeSkillMediaParams("run_yolo", map[string]interface{}{
+		"capture":    "no",
+		"image_path": missingState,
+	}); err == nil {
+		t.Fatal("missing state-dir image_path must not pass as a read path")
+	}
+	missingMedia := filepath.Join(mediaDir, "missing-input.wav")
+	if _, err := e.sanitizeSkillMediaParams("audio_event_detect", map[string]interface{}{
+		"audio_path": missingMedia,
+	}); err != nil {
+		t.Fatalf("missing manifest-default read path inside media roots rejected: %v", err)
+	}
+	syncOut := filepath.Join(mediaDir, "nested", "sync.jpg")
+	if _, err := e.sanitizeSkillMediaParams("vision_state_sync", map[string]interface{}{"image_path": syncOut}); err != nil {
+		t.Fatalf("vision_state_sync media output rejected: %v", err)
+	}
+}
+
+func TestSkillMediaManifestDefaultsAndDuration(t *testing.T) {
+	e := newTestEngine(t)
+	mediaDir := t.TempDir()
+	t.Setenv("NORA_MEDIA_DIR", mediaDir)
+	t.Setenv("NORA_HARDWARE", "0")
+
+	fastOut := filepath.Join(mediaDir, "fast.jpg")
+	fastManifest := fmt.Sprintf("---\nname: fast_capture\nexec_type: shell\ncommand: ./run.sh\ninput_format: env\noutput_format: json\ntimeout: 30\nrequires_hardware: true\nparameters:\n  - name: output\n    type: string\n    default: %q\n  - name: width\n    type: integer\n    default: 1920\n---\n", fastOut)
+	writeTestSkill(t, "fast_capture", fastManifest, map[string]string{
+		"run.sh": "#!/bin/sh\necho '{\"status\":\"success\"}'\n",
+	})
+	res, err := e.executeExternalSkill("fast_capture", map[string]interface{}{}, 0)
+	if err != nil {
+		t.Fatalf("fast_capture manifest default output rejected: %v", err)
+	}
+	if res["status"] != "skipped" {
+		t.Fatalf("fast_capture with hardware absent = %#v, want skipped", res)
+	}
+	if clean, err := e.sanitizeSkillMediaParams("fast_capture", map[string]interface{}{
+		"output": filepath.Join(mediaDir, "explicit.jpg"),
+	}); err != nil || clean["output"] == "" {
+		t.Fatalf("fast_capture output write path rejected: clean=%#v err=%v", clean, err)
+	}
+
+	audioOut := filepath.Join(mediaDir, "record.wav")
+	audioManifest := fmt.Sprintf("---\nname: audio_interaction\nexec_type: shell\ncommand: ./run.sh\ninput_format: env\noutput_format: json\ntimeout: 60\nrequires_hardware: true\nparameters:\n  - name: duration\n    type: string\n    default: \"3\"\n  - name: output_path\n    type: string\n    default: %q\n---\n", audioOut)
+	writeTestSkill(t, "audio_interaction", audioManifest, map[string]string{
+		"run.sh": "#!/bin/sh\necho '{\"status\":\"success\"}'\n",
+	})
+	res, err = e.executeExternalSkill("audio_interaction", map[string]interface{}{"duration": 0}, 0)
+	if err != nil {
+		t.Fatalf("audio_interaction duration=0 rejected: %v", err)
+	}
+	if res["status"] != "skipped" {
+		t.Fatalf("audio_interaction with hardware absent = %#v, want skipped", res)
+	}
+	clean, err := e.sanitizeSkillMediaParams("audio_interaction", map[string]interface{}{
+		"duration":    0,
+		"output_path": audioOut,
+	})
+	if err != nil || clean["duration"] != 0 {
+		t.Fatalf("audio_interaction sanitize = %#v err=%v", clean, err)
+	}
+	if _, err := e.sanitizeSkillMediaParams("capture_video", map[string]interface{}{
+		"duration":    0,
+		"output_path": filepath.Join(mediaDir, "video.mp4"),
+	}); err == nil {
+		t.Fatal("capture_video duration=0 must remain rejected")
+	}
+	if _, err := e.sanitizeSkillMediaParams("capture_image", map[string]interface{}{
+		"duration":    601,
+		"output_path": filepath.Join(mediaDir, "img.jpg"),
+	}); err == nil {
+		t.Fatal("duration above 600 must be rejected")
+	}
+}
+
+func TestShellPathOrdinaryWordsWithDefaultStateDir(t *testing.T) {
+	e := newTestEngine(t)
+	e.stateDir = "."
+	for _, word := range []string{"contents", "hello", "status", "volume"} {
+		if err := validateShellPathArg(e, word); err != nil {
+			t.Fatalf("ordinary shell word %q rejected: %v", word, err)
+		}
+	}
+	if err := validateSafeShellArgs(e, "amixer", []string{"-Dhw:0", "contents"}); err != nil {
+		t.Fatalf("amixer contents args rejected with default stateDir: %v", err)
+	}
+	if !e.isApproved("amixer -Dhw:0 contents") || !e.isApproved("echo hello") {
+		t.Fatal("ordinary shell commands must stay approved with stateDir='.'")
+	}
+	for _, arg := range []string{"program.yaml", ".env", "/etc/passwd", "../escape.txt", "foo/bar"} {
+		if err := validateShellPathArg(e, arg); err == nil {
+			t.Fatalf("protected/path-like arg %q was accepted", arg)
+		}
+	}
+}
+
+func TestTimeoutKillsDescendantIgnoringTerm(t *testing.T) {
+	oldMem := commandMemoryLimitKB.Swap(0)
+	t.Cleanup(func() { commandMemoryLimitKB.Store(oldMem) })
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	script := `sh -c 'trap "" TERM; exec sleep 30' >/dev/null 2>&1 & child=$!; echo "$child" > "$1"; trap 'exit 0' TERM; wait`
+	cmd := exec.Command("sh", "-c", script, "sh", pidFile)
+	started := time.Now()
+	if _, err := executeCmdWithTimeout(cmd, 1); err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("timeout took %v, expected bounded kill", elapsed)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read descendant pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid descendant pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("descendant pid %d survived timeout SIGKILL", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestMCPSlowlorisPreAuthDeadlineAndSlotRelease(t *testing.T) {
+	oldTimeout := mcpPreAuthTimeout
+	mcpPreAuthTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { mcpPreAuthTimeout = oldTimeout })
+
+	e := newTestEngine(t)
+	e.apiToken = "secret"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go e.serveMCPListener(ln, 1)
+
+	slow, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial slow client: %v", err)
+	}
+	if _, err := io.WriteString(slow, `{"jsonrpc":"2.0","id":1`); err != nil {
+		t.Fatalf("write partial frame: %v", err)
+	}
+	slow.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if n, readErr := slow.Read(buf); readErr == nil || n > 0 {
+		t.Fatalf("slow pre-auth connection was not closed: n=%d err=%v", n, readErr)
+	} else if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatal("server left slow pre-auth connection open past the short deadline")
+	}
+	slow.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var lastErr error
+	for {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err == nil {
+			dec := json.NewDecoder(conn)
+			if _, werr := io.WriteString(conn, `{"jsonrpc":"2.0","id":2,"method":"initialize","token":"secret"}`+"\n"); werr != nil {
+				lastErr = werr
+			} else {
+				conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+				var resp MCPResponse
+				if derr := dec.Decode(&resp); derr != nil {
+					lastErr = derr
+				} else if resp.Error != nil || resp.Result == nil {
+					lastErr = fmt.Errorf("unexpected response: %+v", resp)
+				} else {
+					conn.Close()
+					return
+				}
+			}
+			conn.Close()
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot was not released after slowloris close: %v", lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestOmittedStepTimeoutHonorsManifestTimeout(t *testing.T) {
+	e := newTestEngine(t)
+	writeTestSkill(t, "slow_manifest", "---\nname: slow_manifest\nexec_type: shell\ncommand: ./run.sh\ninput_format: env\noutput_format: json\ntimeout: 1\n---\n", map[string]string{
+		"run.sh": "#!/bin/sh\nsleep 2\necho '{\"status\":\"success\"}'\n",
+	})
+	taskPath := filepath.Join(TasksDir, "slow_manifest.yaml")
+	writeFile(t, taskPath, "- id: slow_manifest_task\n  name: Slow Manifest\n  status: pending\n  priority: 5\n  steps:\n    - id: s1\n      action: call_skill\n      expect:\n        status: success\n      parameters:\n        skill_name: slow_manifest\n", 0644)
+	task, err := loadOneShotTask(taskPath)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	task.SourceFile = taskPath
+	started := time.Now()
+	e.executeTask(task)
+	elapsed := time.Since(started)
+	if task.Status == "completed" {
+		t.Fatalf("omitted step timeout ignored manifest timeout: status=%q elapsed=%v", task.Status, elapsed)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("manifest timeout was not applied; elapsed=%v", elapsed)
+	}
+}
+
+func TestHardwareSkippedRepeatIsTerminal(t *testing.T) {
+	e := newTestEngine(t)
+	t.Setenv("NORA_HARDWARE", "0")
+	mediaDir := t.TempDir()
+	t.Setenv("NORA_MEDIA_DIR", mediaDir)
+	writeTestSkill(t, "capture_image", "---\nname: capture_image\nexec_type: shell\ncommand: ./run.sh\ninput_format: env\noutput_format: json\nrequires_hardware: true\n---\n", map[string]string{
+		"run.sh": "#!/bin/sh\necho '{\"status\":\"success\"}'\n",
+	})
+	outPath := filepath.Join(mediaDir, "skip.jpg")
+	taskPath := filepath.Join(TasksDir, "skip_repeat.yaml")
+	writeFile(t, taskPath, "- id: skip_repeat\n  name: Skip Repeat\n  status: pending\n  priority: 5\n  steps:\n    - id: s1\n      action: capture_image\n      parameters:\n        output_path: "+outPath+"\n      repeat:\n        interval_sec: 0\n        max_iterations: 5\n", 0644)
+	task, err := loadOneShotTask(taskPath)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	task.SourceFile = taskPath
+	e.executeTask(task)
+	if task.Status != "skipped" {
+		t.Fatalf("status = %q, want skipped", task.Status)
+	}
+	entries := e.loadRecentExperiments(10)
+	if len(entries) != 1 || entries[0].StepsRun != 1 || entries[0].StepsSkipped != 1 {
+		t.Fatalf("hardware-skipped repeat must run once, got %+v", entries)
+	}
+}
+
+func TestNativeHardwareGateAndSafeNativeSkills(t *testing.T) {
+	e := newTestEngine(t)
+	t.Setenv("NORA_HARDWARE", "0")
+	for _, name := range []string{"i2c_scan", "probe_cvitek", "adc_read", "pwm_control", "npu_inspect"} {
+		res, err := e.callSkill(name, map[string]interface{}{"channel": "0"}, 5)
+		if err != nil {
+			t.Fatalf("callSkill(%s) error: %v", name, err)
+		}
+		if res["status"] != "skipped" {
+			t.Fatalf("native hardware skill %s = %#v, want skipped", name, res)
+		}
+	}
+	if res, err := e.executeMCPTool("adc_read", map[string]interface{}{"channel": "0"}); err != nil || res["status"] != "skipped" {
+		t.Fatalf("MCP adc_read with hardware absent = %#v err=%v", res, err)
+	}
+	res, err := e.callSkill("list_skills", nil, 5)
+	if err != nil || res["status"] == "skipped" {
+		t.Fatalf("list_skills must remain unaffected by hardware gate: %#v err=%v", res, err)
+	}
+	if _, ok := res["skills"]; !ok {
+		t.Fatalf("list_skills result missing skills: %#v", res)
+	}
+	res, err = e.callSkill("ls_models", nil, 5)
+	if err != nil || res["status"] == "skipped" {
+		t.Fatalf("ls_models must remain unaffected by hardware gate: %#v err=%v", res, err)
+	}
+	if _, ok := res["models"]; !ok {
+		t.Fatalf("ls_models result missing models: %#v", res)
+	}
+}
+
+func TestProgramConfigStrictFailClosedAndShipped(t *testing.T) {
+	data, err := os.ReadFile("program.yaml")
+	if err != nil {
+		t.Fatalf("read shipped program.yaml: %v", err)
+	}
+	cfg, err := parseProgramConfig(data)
+	if err != nil {
+		t.Fatalf("shipped program.yaml failed strict parse: %v", err)
+	}
+	if cfg.Metadata.Name == "" || cfg.Constraints.MaxMemoryMB <= 0 {
+		t.Fatalf("shipped program.yaml decoded incompletely: %+v", cfg.Metadata)
+	}
+
+	e := newTestEngine(t)
+	if err := e.loadProgramFile("program.yaml"); err != nil {
+		t.Fatalf("loadProgramFile shipped failed: %v", err)
+	}
+	if e.Program.Constraints.MaxTimeout <= 0 {
+		t.Fatalf("shipped constraints max timeout not loaded: %+v", e.Program.Constraints)
+	}
+
+	fallback := &Engine{}
+	if err := fallback.loadProgramFile(filepath.Join(t.TempDir(), "absent.yaml")); err != nil {
+		t.Fatalf("missing program file fallback failed: %v", err)
+	}
+	if fallback.Program.Metadata.Name != "default-agent" || fallback.Program.Constraints.MaxTimeout != DefaultMaxTimeoutSeconds {
+		t.Fatalf("missing-file fallback wrong: %+v", fallback.Program)
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.yaml")
+	writeFile(t, badPath, "metadata:\n  name: x\nunknown_key: true\n", 0644)
+	strict := &Engine{}
+	strict.Program.Constraints.Readonly = []string{"/protected/*"}
+	strict.Program.Constraints.RequiresApproval = []string{"rm"}
+	strict.Program.Constraints.MaxTimeout = 7
+	if err := strict.loadProgramFile(badPath); err == nil {
+		t.Fatal("program.yaml with unknown keys must fail strict parse")
+	}
+	if strict.Program.Constraints.MaxTimeout != 7 || len(strict.Program.Constraints.Readonly) != 1 || len(strict.Program.Constraints.RequiresApproval) != 1 {
+		t.Fatalf("strict parse failure silently dropped constraints/permissions: %+v", strict.Program.Constraints)
+	}
+	malformed := filepath.Join(t.TempDir(), "malformed.yaml")
+	writeFile(t, malformed, "constraints: [unterminated\n", 0644)
+	if err := strict.loadProgramFile(malformed); err == nil {
+		t.Fatal("malformed program.yaml must fail strict parse")
+	}
+}
+
+func TestSkillManifestSymlinkRejected(t *testing.T) {
+	e := newTestEngine(t)
+	dir := writeTestSkill(t, "linked_manifest", "---\nname: linked_manifest\nexec_type: shell\ncommand: ./run.sh\ninput_format: env\noutput_format: json\n---\n", map[string]string{
+		"run.sh": "#!/bin/sh\necho '{\"status\":\"success\"}'\n",
+	})
+	manifestPath := filepath.Join(dir, "SKILL.md")
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatalf("remove manifest: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	writeFile(t, outside, "---\nname: linked_manifest\nexec_type: shell\ncommand: ./run.sh\n---\n", 0644)
+	if err := os.Symlink(outside, manifestPath); err != nil {
+		t.Fatalf("symlink manifest: %v", err)
+	}
+	if _, err := e.loadSkillConfig("linked_manifest"); err == nil {
+		t.Fatal("symlinked SKILL.md must be rejected")
+	}
+	if _, err := e.callSkill("linked_manifest", map[string]interface{}{}, 5); err == nil {
+		t.Fatal("callSkill must not follow a symlinked SKILL.md")
+	}
+}
+
+func TestSubAgentConcurrencyAndTaskIDSelection(t *testing.T) {
+	e := newTestEngine(t)
+	multiPath := filepath.Join(t.TempDir(), "multi.yaml")
+	multi := "- id: first_task\n  name: First\n  status: pending\n  priority: 5\n  steps:\n    - id: s1\n      action: shell_cmd\n      expect: {}\n      parameters:\n        cmd: echo first\n- id: second_task\n  name: Second\n  status: pending\n  priority: 5\n  steps:\n    - id: s1\n      action: shell_cmd\n      expect: {}\n      parameters:\n        cmd: echo second\n"
+	writeFile(t, multiPath, multi, 0644)
+	selected, err := loadOneShotTask(multiPath, "second_task")
+	if err != nil || selected.ID != "second_task" {
+		t.Fatalf("loadOneShotTask by id = %#v err=%v", selected, err)
+	}
+	first, err := loadOneShotTask(multiPath)
+	if err != nil || first.ID != "first_task" {
+		t.Fatalf("loadOneShotTask default = %#v err=%v", first, err)
+	}
+	if _, err := loadOneShotTask(multiPath, "missing_task"); err == nil {
+		t.Fatal("missing --task-id must not silently fall back")
+	}
+
+	resultPath := filepath.Join(t.TempDir(), "result.json")
+	oldArgs := os.Args
+	os.Args = []string{"nora", "--sub-agent", "--task", multiPath, "--task-id", "second_task", "--result", resultPath}
+	t.Cleanup(func() { os.Args = oldArgs })
+	e.runSubAgentMode()
+	var result map[string]interface{}
+	if err := json.Unmarshal(readFileBytes(t, resultPath), &result); err != nil {
+		t.Fatalf("decode sub-agent result: %v", err)
+	}
+	if result["task_id"] != "second_task" || result["status"] != "completed" {
+		t.Fatalf("sub-agent selected wrong task: %#v", result)
+	}
+
+	e2 := newTestEngine(t)
+	e2.Program.SubAgents.MaxConcurrent = 1
+	started := make(chan []string, 2)
+	release := make(chan struct{})
+	var startCalls atomic.Int32
+	start := func(cmd *exec.Cmd) error {
+		startCalls.Add(1)
+		started <- append([]string(nil), cmd.Args...)
+		<-release
+		return fmt.Errorf("boom")
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- e2.spawnSubAgentWith("tasks.yaml", "task_one", start)
+	}()
+	var args []string
+	select {
+	case args = <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first sub-agent spawn did not reach start")
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--task-id") || !strings.Contains(joined, "task_one") {
+		t.Fatalf("spawn args missing --task-id: %v", args)
+	}
+	if err := e2.spawnSubAgentWith("tasks.yaml", "task_two", start); err == nil || !strings.Contains(err.Error(), "max sub-agents") {
+		t.Fatalf("concurrent spawn over limit = %v, want max sub-agents error", err)
+	}
+	close(release)
+	if err := <-errCh; err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("first spawn error = %v, want surfaced start error", err)
+	}
+	if err := e2.spawnSubAgentWith("tasks.yaml", "task_three", start); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("slot not released after spawn failure: %v", err)
+	}
+	if got := startCalls.Load(); got != 2 {
+		t.Fatalf("start calls = %d, want 2 (reservation not atomic/released)", got)
+	}
+	e2.mu.Lock()
+	reserved := e2.subAgentReserved
+	e2.mu.Unlock()
+	if reserved != 0 {
+		t.Fatalf("reserved sub-agent slots leaked: %d", reserved)
+	}
+}
+
+func TestSpawnSubtasksConfinement(t *testing.T) {
+	e := newTestEngine(t)
+	sourceRoot := t.TempDir()
+	outsideRoot := t.TempDir()
+	writeFile(t, filepath.Join(sourceRoot, "valid.yaml"), "- id: child\n", 0644)
+	outsideFile := filepath.Join(outsideRoot, "outside.yaml")
+	writeFile(t, outsideFile, "- id: outside\n", 0644)
+	if err := os.Symlink(outsideFile, filepath.Join(sourceRoot, "link.yaml")); err != nil {
+		t.Fatalf("symlink source: %v", err)
+	}
+	victim := filepath.Join(outsideRoot, "victim-created.yaml")
+	if err := os.Symlink(victim, filepath.Join(TasksDir, "victim.yaml")); err != nil {
+		t.Fatalf("symlink target: %v", err)
+	}
+	writeFile(t, filepath.Join(sourceRoot, "victim.yaml"), "- id: victim\n", 0644)
+	parentDir := filepath.Dir(sourceRoot)
+	escapeName := filepath.Base(sourceRoot) + "_escape.yaml"
+	writeFile(t, filepath.Join(parentDir, escapeName), "- id: escape\n", 0644)
+
+	parent := &Task{
+		ID:         "parent",
+		SourceFile: filepath.Join(sourceRoot, "parent.yaml"),
+		Subtasks: []Subtask{
+			{ID: "ok", Name: "ok", File: "valid.yaml"},
+			{ID: "abs", Name: "abs", File: outsideFile},
+			{ID: "trav", Name: "trav", File: "../" + escapeName},
+			{ID: "link", Name: "link", File: "link.yaml"},
+			{ID: "victim", Name: "victim", File: "victim.yaml"},
+		},
+	}
+	e.spawnSubtasks(parent)
+	data, err := os.ReadFile(filepath.Join(TasksDir, "valid.yaml"))
+	if err != nil || string(data) != "- id: child\n" {
+		t.Fatalf("valid subtask not copied: data=%q err=%v", string(data), err)
+	}
+	for _, name := range []string{"outside.yaml", escapeName, "link.yaml"} {
+		if _, err := os.Lstat(filepath.Join(TasksDir, name)); err == nil {
+			t.Fatalf("rejected subtask %q was copied into tasks dir", name)
+		}
+	}
+	if _, err := os.Lstat(victim); err == nil {
+		t.Fatal("dangling target symlink allowed subtask write outside tasks dir")
+	}
+	if info, err := os.Lstat(filepath.Join(TasksDir, "victim.yaml")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("victim target symlink was replaced: info=%v err=%v", info, err)
 	}
 }

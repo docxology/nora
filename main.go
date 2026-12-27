@@ -537,6 +537,26 @@ func validateShellPathArg(e *Engine, arg string) error {
 	if hasParentTraversal(arg) {
 		return fmt.Errorf("path traversal is not allowed: %q", arg)
 	}
+	pathLike := filepath.IsAbs(arg) || strings.ContainsAny(arg, `/\`)
+	if !pathLike {
+		// Ordinary shell words such as "contents" or "hello" are not paths.
+		// Do not resolve them against the current directory (where stateDir
+		// defaults to ".") or they look like paths inside a protected state
+		// directory. Still reject bare engine/secret filenames.
+		base := filepath.Base(arg)
+		for _, f := range engineFiles {
+			if base == f {
+				return fmt.Errorf("engine file %q is protected", base)
+			}
+		}
+		if base == ".env" {
+			return fmt.Errorf(".env is protected")
+		}
+		if e != nil && e.isReadonly(arg) {
+			return fmt.Errorf("path %q is readonly", arg)
+		}
+		return nil
+	}
 	cleaned := filepath.Clean(arg)
 	abs, err := filepath.Abs(cleaned)
 	if err != nil {
@@ -825,13 +845,57 @@ func paramString(p map[string]interface{}, k, d string) string {
 }
 
 func paramBool(p map[string]interface{}, k string, d bool) bool {
-	if v, ok := p[k].(bool); ok {
-		return v
+	v, ok := p[k]
+	if !ok {
+		return d
 	}
-	if v, ok := p[k].(string); ok {
-		return strings.ToLower(v) == "true"
+	// Match the skill-side as_bool() semantics: boolean true, "1"/"true"/
+	// "yes"/"on" (case-insensitive), and numeric 1/non-zero values are truthy.
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "1", "true", "yes", "on":
+			return true
+		default:
+			return false
+		}
+	case int:
+		return x != 0
+	case int8:
+		return x != 0
+	case int16:
+		return x != 0
+	case int32:
+		return x != 0
+	case int64:
+		return x != 0
+	case uint:
+		return x != 0
+	case uint8:
+		return x != 0
+	case uint16:
+		return x != 0
+	case uint32:
+		return x != 0
+	case uint64:
+		return x != 0
+	case float32:
+		return x != 0
+	case float64:
+		return x != 0
+	case []interface{}:
+		return len(x) > 0
+	case map[string]interface{}:
+		return len(x) > 0
+	default:
+		// Unknown non-nil values are treated as truthy so write confinement
+		// fails safe rather than letting a skill parse a capture request.
+		return true
 	}
-	return d
 }
 
 func truncateString(s string, n int) string {
@@ -937,12 +1001,7 @@ func (e *Engine) executeExternalSkill(name string, params map[string]interface{}
 	}
 	if config.RequiresHardware && !hasBoardHardware() {
 		log.Printf("⏭️  Skill %q skipped: requires board hardware, none present on this host", name)
-		return map[string]interface{}{
-			"status": "skipped",
-			"reason": "requires board hardware (camera, NPU, I2C, GPIO, or audio capture); none present on this host",
-			"skill":  name,
-			"hint":   "run this skill on the board, or set NORA_HARDWARE=1 if devices are passed through",
-		}, nil
+		return hardwareSkippedSkillResult(name), nil
 	}
 
 	var result map[string]interface{}
@@ -957,6 +1016,10 @@ func (e *Engine) executeExternalSkill(name string, params map[string]interface{}
 		handlerName := config.Command
 		if handlerName == "" {
 			handlerName = config.Name
+		}
+		if nativeSkillRequiresHardware(handlerName) && !hasBoardHardware() {
+			log.Printf("⏭️  Native skill %q skipped: requires board hardware, none present on this host", name)
+			return hardwareSkippedSkillResult(name), nil
 		}
 		handler, ok := nativeSkills[handlerName]
 		if !ok {
@@ -1497,20 +1560,26 @@ func nativeNPUInspect(e *Engine, params map[string]interface{}) (map[string]inte
 		return nil, fmt.Errorf("NPU model file %s is invalid/too small (size: %d bytes)", modelPath, info.Size())
 	}
 
+	if binPath == "" {
+		return nil, fmt.Errorf("cvimodel_tool binary not found")
+	}
 	cmd := exec.Command(binPath, args...)
 	sdkPatch := "/root/libs_patch"
 	cmd.Env = append(scrubSecretEnv(os.Environ()),
 		"LD_LIBRARY_PATH="+sdkPatch+"/lib:"+sdkPatch+"/middleware_v2:"+sdkPatch+"/middleware_v2_3rd:"+sdkPatch+"/tpu_sdk_libs:"+sdkPatch+":"+sdkPatch+"/opencv",
 	)
 
-	out, err := cmd.CombinedOutput()
+	// Run through the shared timeout/output/memory/process-group controls
+	// instead of CombinedOutput (which has no bounds or kill guarantees).
+	out, err := executeCmdWithTimeout(cmd, 10)
 	if err != nil {
-		return nil, fmt.Errorf("cvimodel_tool failed: %v, output: %s", err, string(out))
+		return nil, fmt.Errorf("cvimodel_tool failed: %v, output: %s", err, out)
 	}
 
 	return map[string]interface{}{
-		"info": string(out),
-		"bin":  binPath,
+		"status": "available",
+		"info":   out,
+		"bin":    binPath,
 	}, nil
 }
 
@@ -1582,7 +1651,13 @@ func nativeVisionSync(e *Engine, params map[string]interface{}) (map[string]inte
 
 func nativeDummyVerify(e *Engine, params map[string]interface{}) (map[string]interface{}, error) {
 	log.Printf("🧪 [NATIVE] dummy_led_verify executed")
-	return map[string]interface{}{"status": "ok", "led": "verified"}, nil
+	return map[string]interface{}{
+		"status":            "ok",
+		"simulated":         true,
+		"hardware_verified": false,
+		"led_state":         "not-controlled",
+		"message":           "dummy_led_verify is a software smoke-test stub; no LED hardware was accessed",
+	}, nil
 }
 
 func nativeListModels(e *Engine, params map[string]interface{}) (map[string]interface{}, error) {
@@ -1844,6 +1919,7 @@ type Engine struct {
 	flushInterval    int
 	idleCount        int
 	subAgentPIDs     map[int]string // pid → task file
+	subAgentReserved int
 	activeTasks      map[string]bool
 	activeWG         sync.WaitGroup
 	stateDir         string
@@ -2271,32 +2347,51 @@ func parseEnvFile(path string) error {
 	return scanner.Err()
 }
 
-func (e *Engine) loadProgram() {
-	data, err := os.ReadFile("program.yaml")
+func applyProgramFallback(e *Engine) {
+	e.Program = ProgramConfig{}
+	e.Program.Metadata.Name = "default-agent"
+	e.Program.Metadata.Version = AgentVersion
+	e.Program.Constraints.MaxMemoryMB = 64
+	e.Program.Constraints.MaxTimeout = DefaultMaxTimeoutSeconds
+	e.Program.Loop.NeverStop = true
+	e.Program.Loop.PollInterval = 5
+}
+
+func parseProgramConfig(data []byte) (ProgramConfig, error) {
+	var cfg ProgramConfig
+	if err := decodeYAMLStrict(data, &cfg); err != nil {
+		return ProgramConfig{}, err
+	}
+	if cfg.Constraints.MaxMemoryMB <= 0 {
+		cfg.Constraints.MaxMemoryMB = 64
+	}
+	return cfg, nil
+}
+
+func (e *Engine) loadProgramFile(path string) error {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Printf("⚠️ program.yaml missing, loading minimal fallback: %v", err)
-		e.Program = ProgramConfig{}
-		e.Program.Metadata.Name = "default-agent"
-		e.Program.Metadata.Version = AgentVersion
-		e.Program.Constraints.MaxMemoryMB = 64
-		e.Program.Constraints.MaxTimeout = DefaultMaxTimeoutSeconds
-		e.Program.Loop.NeverStop = true
-		e.Program.Loop.PollInterval = 5
-		return
+		if os.IsNotExist(err) {
+			log.Printf("⚠️ %s missing, loading minimal fallback: %v", path, err)
+			applyProgramFallback(e)
+			return nil
+		}
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if err := decodeYAMLStrict(data, &e.Program); err != nil {
-		log.Printf("⚠️ program.yaml parse failed (strict schema), using minimal defaults: %v", err)
-		e.Program = ProgramConfig{}
-		e.Program.Metadata.Name = "default-agent"
-		e.Program.Metadata.Version = AgentVersion
-		e.Program.Constraints.MaxMemoryMB = 64
-		e.Program.Constraints.MaxTimeout = DefaultMaxTimeoutSeconds
-		e.Program.Loop.NeverStop = true
-		e.Program.Loop.PollInterval = 5
+	cfg, err := parseProgramConfig(data)
+	if err != nil {
+		return fmt.Errorf("strict parse of %s failed: %w", path, err)
 	}
-	// Safety: ensure a baseline memory limit if unspecified
-	if e.Program.Constraints.MaxMemoryMB <= 0 {
-		e.Program.Constraints.MaxMemoryMB = 64
+	e.Program = cfg
+	return nil
+}
+
+func (e *Engine) loadProgram() {
+	// Malformed or unknown-key configurations must fail closed: silently
+	// falling back would drop constraints.readonly/requires_approval and max
+	// timeout/memory limits. Only a missing file keeps the minimal fallback.
+	if err := e.loadProgramFile("program.yaml"); err != nil {
+		log.Fatalf("❌ program.yaml refused (constraints/permissions cannot be dropped): %v", err)
 	}
 }
 
@@ -2704,17 +2799,50 @@ func (e *Engine) updateHypothesisStatus(id, status string) {
 // Sub-agents run a single task file, write results to a JSON file, exit.
 // Parent polls for result files and collects them.
 
-func (e *Engine) spawnSubAgent(taskFile string) error {
-	e.mu.Lock()
-	activeCount := len(e.subAgentPIDs)
-	e.mu.Unlock()
-
-	if activeCount >= e.Program.SubAgents.MaxConcurrent {
-		return fmt.Errorf("max sub-agents (%d) reached", e.Program.SubAgents.MaxConcurrent)
+func (e *Engine) spawnSubAgent(taskFile string, taskIDs ...string) error {
+	taskID := ""
+	if len(taskIDs) > 0 {
+		taskID = strings.TrimSpace(taskIDs[0])
 	}
+	return e.spawnSubAgentWith(taskFile, taskID, func(cmd *exec.Cmd) error {
+		return cmd.Start()
+	})
+}
+
+func (e *Engine) spawnSubAgentWith(taskFile, taskID string, start func(*exec.Cmd) error) error {
+	maxConcurrent := e.Program.SubAgents.MaxConcurrent
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
+	}
+	e.mu.Lock()
+	activeCount := len(e.subAgentPIDs) + e.subAgentReserved
+	if activeCount >= maxConcurrent {
+		e.mu.Unlock()
+		return fmt.Errorf("max sub-agents (%d) reached", maxConcurrent)
+	}
+	// Reserve the slot before cmd.Start so concurrent callers cannot all pass
+	// the count check and exceed max_concurrent.
+	e.subAgentReserved++
+	e.mu.Unlock()
+	reserved := true
+	releaseReservation := func() {
+		if !reserved {
+			return
+		}
+		e.mu.Lock()
+		if e.subAgentReserved > 0 {
+			e.subAgentReserved--
+		}
+		e.mu.Unlock()
+		reserved = false
+	}
+	defer releaseReservation()
 
 	resultFile := filepath.Join(e.Program.SubAgents.ResultDir,
 		fmt.Sprintf("result_%d.json", time.Now().UnixNano()))
+	if err := os.MkdirAll(e.Program.SubAgents.ResultDir, 0755); err != nil {
+		return fmt.Errorf("sub-agent result dir: %v", err)
+	}
 
 	// Re-exec ourselves with --sub-agent flag
 	selfPath, _ := os.Executable()
@@ -2722,18 +2850,32 @@ func (e *Engine) spawnSubAgent(taskFile string) error {
 		selfPath = "./nano-os-agent"
 	}
 
-	cmd := exec.Command(selfPath, "--sub-agent", "--task", taskFile, "--result", resultFile)
+	args := []string{"--sub-agent", "--task", taskFile, "--task-id", taskID, "--result", resultFile}
+	cmd := exec.Command(selfPath, args...)
 	cmd.Env = scrubSecretEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	if err := cmd.Start(); err != nil {
+	if start == nil {
+		start = func(cmd *exec.Cmd) error { return cmd.Start() }
+	}
+	if err := start(cmd); err != nil {
 		return fmt.Errorf("sub-agent spawn failed: %v", err)
+	}
+	if cmd.Process == nil {
+		return fmt.Errorf("sub-agent spawn failed: process was not started")
 	}
 
 	pid := cmd.Process.Pid
 	e.mu.Lock()
+	if e.subAgentPIDs == nil {
+		e.subAgentPIDs = make(map[int]string)
+	}
 	e.subAgentPIDs[pid] = resultFile
+	if e.subAgentReserved > 0 {
+		e.subAgentReserved--
+	}
 	e.mu.Unlock()
+	reserved = false
 
 	log.Printf("🔀 Spawned sub-agent PID %d for %s → %s", pid, taskFile, resultFile)
 
@@ -2883,6 +3025,13 @@ func readJSONMessage(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	}
 }
 
+var mcpPreAuthTimeout = 10 * time.Second
+
+const (
+	mcpIdleTimeout          = 10 * time.Minute
+	mcpAuthErrorWriteWindow = 2 * time.Second
+)
+
 func (e *Engine) handleMCPConnection(conn net.Conn) {
 	defer conn.Close()
 	defer func() {
@@ -2890,9 +3039,10 @@ func (e *Engine) handleMCPConnection(conn net.Conn) {
 			log.Printf("⚠️ MCP connection panic recovered: %v", r)
 		}
 	}()
-	// Set an idle deadline to prevent goroutine leaks from abandoned connections.
-	// 10-minute timeout for interactive sessions.
-	conn.SetDeadline(time.Now().Add(10 * time.Minute))
+	// Pre-auth slowloris protection: allow only a short window to deliver the
+	// first message (which carries the token), not the full interactive idle
+	// timeout. After successful auth/response the idle deadline is extended.
+	conn.SetReadDeadline(time.Now().Add(mcpPreAuthTimeout))
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	encoder := json.NewEncoder(conn)
@@ -2909,9 +3059,16 @@ func (e *Engine) handleMCPConnection(conn net.Conn) {
 			log.Printf("⚠️ MCP invalid json: %v", err)
 			return
 		}
-		// Reset deadline on interaction
-		conn.SetDeadline(time.Now().Add(10 * time.Minute))
 		resp := e.handleMCPRequest(&req)
+		if resp.Error != nil && resp.Error.Code == -32001 {
+			// Unauthorized connections are closed immediately after the error
+			// instead of retaining a long interactive deadline and slot.
+			conn.SetWriteDeadline(time.Now().Add(mcpAuthErrorWriteWindow))
+			_ = encoder.Encode(resp)
+			return
+		}
+		// Reset deadline on interaction
+		conn.SetDeadline(time.Now().Add(mcpIdleTimeout))
 		if err := encoder.Encode(resp); err != nil {
 			log.Printf("⚠️ MCP encode error: %v", err)
 			return
@@ -3301,6 +3458,87 @@ func pathWithinAnyRoots(roots []string, candidate string) bool {
 	return false
 }
 
+// rejectSymlinkComponentsBelowRoot rejects any symlink component below the
+// matching allowed root while permitting an OS-level alias such as macOS
+// /tmp -> /private/tmp (the alias is at the root prefix, never below it).
+func rejectSymlinkComponentsBelowRoot(rawPath, resolved, root string) error {
+	rawClean := filepath.Clean(rawPath)
+	rootClean := filepath.Clean(root)
+	if rawClean == resolved {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(rawClean, string(os.PathSeparator)), string(os.PathSeparator))
+	prefixLen := -1
+	for i := 0; i <= len(parts); i++ {
+		prefix := string(os.PathSeparator)
+		if i > 0 {
+			prefix = string(os.PathSeparator) + strings.Join(parts[:i], string(os.PathSeparator))
+		}
+		resolvedPrefix, err := filepath.EvalSymlinks(prefix)
+		if err == nil && filepath.Clean(resolvedPrefix) == rootClean {
+			prefixLen = i
+			break
+		}
+	}
+	if prefixLen < 0 {
+		return fmt.Errorf("path %q has an unseen symlink parent outside %s", rawPath, rootClean)
+	}
+	current := string(os.PathSeparator)
+	if prefixLen > 0 {
+		current = string(os.PathSeparator) + strings.Join(parts[:prefixLen], string(os.PathSeparator))
+	}
+	for _, part := range parts[prefixLen:] {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path %q contains a symlink component: %s", rawPath, current)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("inspect path %q: %v", rawPath, err)
+		}
+	}
+	return nil
+}
+
+func matchAllowedRoot(roots []string, resolved string) (string, bool) {
+	best := ""
+	for _, root := range roots {
+		if root == resolved || !isPathWithin(root, resolved) {
+			continue
+		}
+		if len(root) > len(best) {
+			best = root
+		}
+	}
+	return best, best != ""
+}
+
+func compatibleMediaPath(rawPath, resolved, matchedRoot string) string {
+	rawClean := filepath.Clean(rawPath)
+	if rawClean == resolved {
+		return resolved
+	}
+	for _, alias := range []struct{ prefix, canonical string }{
+		{"/tmp/", "/private/tmp/"}, {"/var/", "/private/var/"},
+	} {
+		if strings.HasPrefix(rawClean, alias.prefix) && strings.HasPrefix(matchedRoot, strings.TrimSuffix(alias.canonical, "/")) {
+			return rawClean
+		}
+	}
+	return resolved
+}
+
+func (e *Engine) validateAllowedMediaPath(rawPath, resolved string, roots []string, label string) (string, error) {
+	matched, ok := matchAllowedRoot(roots, resolved)
+	if !ok {
+		return "", fmt.Errorf("%s %q is outside allowed directories", label, rawPath)
+	}
+	if err := rejectSymlinkComponentsBelowRoot(rawPath, resolved, matched); err != nil {
+		return "", err
+	}
+	return compatibleMediaPath(rawPath, resolved, matched), nil
+}
+
 func (e *Engine) checkProtectedTarget(resolved string) error {
 	base := filepath.Base(resolved)
 	for _, f := range engineFiles {
@@ -3352,9 +3590,10 @@ func (e *Engine) validateMediaWritePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cleanPath := filepath.Clean(absPath)
-	if !pathWithinAnyRoots(e.mediaRoots(), resolved) {
-		return "", fmt.Errorf("output path %q is outside allowed media directories", path)
+	rawPath := filepath.Clean(absPath)
+	safePath, err := e.validateAllowedMediaPath(rawPath, resolved, e.mediaRoots(), "output path")
+	if err != nil {
+		return "", err
 	}
 	if err := e.checkProtectedTarget(resolved); err != nil {
 		return "", err
@@ -3373,10 +3612,15 @@ func (e *Engine) validateMediaWritePath(path string) (string, error) {
 	if reason := e.protectedMediaWriteDirReason(resolved); reason != "" {
 		return "", fmt.Errorf("output path %q is %s", path, reason)
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(resolved), 0755); err != nil {
 		return "", fmt.Errorf("create media directory: %w", err)
 	}
-	return cleanPath, nil
+	if matched, ok := matchAllowedRoot(e.mediaRoots(), resolved); ok {
+		if err := rejectSymlinkComponentsBelowRoot(rawPath, resolved, matched); err != nil {
+			return "", err
+		}
+	}
+	return safePath, nil
 }
 
 func (e *Engine) validateMediaWriteDir(path string) (string, error) {
@@ -3388,9 +3632,10 @@ func (e *Engine) validateMediaWriteDir(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cleanPath := filepath.Clean(absPath)
-	if !pathWithinAnyRoots(e.mediaRoots(), resolved) {
-		return "", fmt.Errorf("output directory %q is outside allowed media directories", path)
+	rawPath := filepath.Clean(absPath)
+	safePath, err := e.validateAllowedMediaPath(rawPath, resolved, e.mediaRoots(), "output directory")
+	if err != nil {
+		return "", err
 	}
 	if err := e.checkProtectedTarget(resolved); err != nil {
 		return "", err
@@ -3401,10 +3646,15 @@ func (e *Engine) validateMediaWriteDir(path string) (string, error) {
 	if reason := e.protectedMediaWriteDirReason(resolved); reason != "" {
 		return "", fmt.Errorf("output directory %q is %s", path, reason)
 	}
-	if err := os.MkdirAll(cleanPath, 0755); err != nil {
+	if err := os.MkdirAll(resolved, 0755); err != nil {
 		return "", fmt.Errorf("create output directory: %w", err)
 	}
-	return cleanPath, nil
+	if matched, ok := matchAllowedRoot(e.mediaRoots(), resolved); ok {
+		if err := rejectSymlinkComponentsBelowRoot(rawPath, resolved, matched); err != nil {
+			return "", err
+		}
+	}
+	return safePath, nil
 }
 
 func (e *Engine) validateMediaReadPath(path string) (string, error) {
@@ -3416,22 +3666,42 @@ func (e *Engine) validateMediaReadPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cleanPath := filepath.Clean(absPath)
-	if !pathWithinAnyRoots(e.readRoots(), resolved) {
-		return "", fmt.Errorf("input path %q is outside allowed read directories", path)
+	rawPath := filepath.Clean(absPath)
+	safePath, err := e.validateAllowedMediaPath(rawPath, resolved, e.readRoots(), "input path")
+	if err != nil {
+		return "", err
 	}
 	if err := e.checkProtectedTarget(resolved); err != nil {
 		return "", err
 	}
-	if info, err := os.Lstat(resolved); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("symlink input path is not allowed: %s", path)
+	info, statErr := os.Lstat(resolved)
+	if statErr != nil {
+		if !os.IsNotExist(statErr) {
+			return "", fmt.Errorf("stat input path %q: %v", path, statErr)
 		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("input path %q is not a regular file", path)
+		// A missing read path must not be usable as an implicit output outside
+		// the write-allowed media roots (e.g. a state-dir or cwd path that a
+		// capture-capable skill could create). Missing paths inside media roots
+		// are already safe write targets (and keep legitimate manifest defaults
+		// such as /tmp/capture.jpg usable).
+		if !pathWithinAnyRoots(e.mediaRoots(), resolved) {
+			return "", fmt.Errorf("input path %q does not exist outside allowed media directories", path)
 		}
+		if reason := e.protectedMediaWriteDirReason(resolved); reason != "" {
+			return "", fmt.Errorf("input path %q is %s", path, reason)
+		}
+		if e.isReadonly(resolved) {
+			return "", fmt.Errorf("input path %q is readonly", path)
+		}
+		return safePath, nil
 	}
-	return cleanPath, nil
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("symlink input path is not allowed: %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("input path %q is not a regular file", path)
+	}
+	return safePath, nil
 }
 
 func parsePositiveIntValue(v interface{}) (int, error) {
@@ -3461,10 +3731,19 @@ func (e *Engine) sanitizeSkillMediaParams(name string, params map[string]interfa
 	for k, v := range params {
 		out[k] = v
 	}
+	capture := paramBool(out, "capture", false)
+	imagePathIsWrite := false
+	switch name {
+	case "run_yolo", "run_tdl_detection":
+		imagePathIsWrite = capture
+	case "vision_state_sync":
+		// vision_state_sync always captures a fresh frame to image_path.
+		imagePathIsWrite = true
+	}
 	for k, v := range out {
 		lkey := strings.ToLower(k)
 		switch lkey {
-		case "output_path", "output_dir", "save_path",
+		case "output_path", "output_dir", "save_path", "output",
 			"image_path", "audio_path", "plot_path", "photo_path", "attachment_path",
 			"input_path", "source_image_path":
 			if v == nil {
@@ -3476,21 +3755,20 @@ func (e *Engine) sanitizeSkillMediaParams(name string, params map[string]interfa
 			}
 			s = strings.TrimSpace(s)
 			if s == "" {
-				out[k] = s
-				continue
+				return nil, fmt.Errorf("%s: %s must not be empty", name, k)
 			}
 			out[k] = s
 			var resolved string
 			var err error
 			switch lkey {
-			case "output_path", "save_path":
+			case "output_path", "save_path", "output":
 				resolved, err = e.validateMediaWritePath(s)
 			case "output_dir":
 				resolved, err = e.validateMediaWriteDir(s)
 			default:
 				// Image/media inputs are read-only unless the vision capture
 				// path explicitly writes its captured frame to image_path.
-				if lkey == "image_path" && name == "run_yolo" && paramBool(out, "capture", false) {
+				if lkey == "image_path" && imagePathIsWrite {
 					resolved, err = e.validateMediaWritePath(s)
 				} else {
 					resolved, err = e.validateMediaReadPath(s)
@@ -3501,10 +3779,16 @@ func (e *Engine) sanitizeSkillMediaParams(name string, params map[string]interfa
 			}
 			out[k] = resolved
 		case "duration":
-			if _, ok := v.(string); ok || v != nil {
+			if v != nil {
 				n, err := parsePositiveIntValue(v)
-				if err != nil || n < 1 || n > 600 {
-					return nil, fmt.Errorf("%s: duration must be an integer in 1..600", name)
+				minDuration := 1
+				if name == "audio_interaction" {
+					// duration=0 is the background recording mode for
+					// audio_interaction; capture skills still require >=1s.
+					minDuration = 0
+				}
+				if err != nil || n < minDuration || n > 600 {
+					return nil, fmt.Errorf("%s: duration must be an integer in %d..600", name, minDuration)
 				}
 				out[k] = n
 			}
@@ -3925,6 +4209,24 @@ func (e *Engine) readMCPResource(uri string) interface{} {
 	}
 }
 
+func nativeSkillRequiresHardware(name string) bool {
+	switch name {
+	case "list_skills", "ls_models", "dummy_led_verify":
+		return false
+	default:
+		return true
+	}
+}
+
+func hardwareSkippedSkillResult(skill string) map[string]interface{} {
+	return map[string]interface{}{
+		"status": "skipped",
+		"reason": "requires board hardware (camera, NPU, I2C, GPIO, or audio capture); none present on this host",
+		"skill":  skill,
+		"hint":   "run this skill on the board, or set NORA_HARDWARE=1 if devices are passed through",
+	}
+}
+
 // hasBoardHardware reports whether this host exposes the peripherals a
 // hardware skill needs. The executor is portable — the same binary runs on the
 // LicheeRV Nano, a laptop, and a cloud VM — so the question is answered from
@@ -4113,6 +4415,10 @@ func (e *Engine) callSkill(name string, params map[string]interface{}, timeout i
 	// Native board-specific SARADC probing must not be shadowed by a simple
 	// external iio-only script when the special cv_saradc node exists.
 	if name == "adc_read" && specialADCNodeExists() {
+		if nativeSkillRequiresHardware("adc_read") && !hasBoardHardware() {
+			log.Printf("⏭️  Native skill %q skipped: requires board hardware, none present on this host", name)
+			return hardwareSkippedSkillResult(name), nil
+		}
 		if handler, ok := nativeSkills["adc_read"]; ok {
 			result, err := handler(e, params)
 			result = normalizeSkillResult(result, err)
@@ -4133,6 +4439,10 @@ func (e *Engine) callSkill(name string, params map[string]interface{}, timeout i
 
 	// 2. Fallback to Native Skill
 	if handler, ok := nativeSkills[name]; ok {
+		if nativeSkillRequiresHardware(name) && !hasBoardHardware() {
+			log.Printf("⏭️  Native skill %q skipped: requires board hardware, none present on this host", name)
+			return hardwareSkippedSkillResult(name), nil
+		}
 		result, err := handler(e, params)
 		result = normalizeSkillResult(result, err)
 		if result != nil {
@@ -4173,11 +4483,27 @@ func (e *Engine) loadSkillConfig(name string) (*SkillConfig, error) {
 		return nil, err
 	}
 	skillMdPath := filepath.Join(skillDir, "SKILL.md")
-	mdInfo, err := os.Stat(skillMdPath)
+	mdInfo, err := os.Lstat(skillMdPath)
 	if err != nil {
 		delete(e.skillCache, name)
 		delete(e.skillMtime, name)
 		return nil, fmt.Errorf("skill %q manifest not found: %v", name, err)
+	}
+	if mdInfo.Mode()&os.ModeSymlink != 0 {
+		delete(e.skillCache, name)
+		delete(e.skillMtime, name)
+		return nil, fmt.Errorf("skill %q manifest must not be a symlink", name)
+	}
+	if !mdInfo.Mode().IsRegular() {
+		delete(e.skillCache, name)
+		delete(e.skillMtime, name)
+		return nil, fmt.Errorf("skill %q manifest is not a regular file", name)
+	}
+	resolvedMdPath, err := filepath.EvalSymlinks(skillMdPath)
+	if err != nil || !isPathWithin(skillDir, resolvedMdPath) {
+		delete(e.skillCache, name)
+		delete(e.skillMtime, name)
+		return nil, fmt.Errorf("skill %q manifest resolves outside its directory", name)
 	}
 	// Check cache with mtime validation (v6.8.30 — hot-reload)
 	if config, ok := e.skillCache[name]; ok {
@@ -4604,7 +4930,13 @@ func (e *Engine) createSkill(name, description, scriptContent string) error {
 // ════════════════════════════════════════════════════════════════════════
 
 func (e *Engine) dispatchAction(action string, params map[string]interface{}, timeout int) (map[string]interface{}, error) {
-	t := clampTimeout(resolveTimeout(timeout), e.Program.Constraints.MaxTimeout)
+	// Preserve an omitted timeout (0) so manifest/skill timeouts can be
+	// resolved at the final execution boundary. Explicit positive task
+	// timeouts are still clamped by the program's max_timeout_seconds.
+	t := 0
+	if timeout > 0 {
+		t = clampTimeout(timeout, e.Program.Constraints.MaxTimeout)
+	}
 	if params == nil {
 		params = make(map[string]interface{})
 	}
@@ -4763,7 +5095,7 @@ func (e *Engine) findNextTask() (*Task, error) {
 	return candidates[0], nil
 }
 
-func loadOneShotTask(path string) (*Task, error) {
+func loadOneShotTask(path string, taskIDs ...string) (*Task, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -4775,7 +5107,28 @@ func loadOneShotTask(path string) (*Task, error) {
 	if len(tasks) == 0 {
 		return nil, fmt.Errorf("task file %s does not contain a task id", path)
 	}
-	t := tasks[0]
+	var t Task
+	wantedID := ""
+	if len(taskIDs) > 0 {
+		wantedID = strings.TrimSpace(taskIDs[0])
+	}
+	if wantedID != "" {
+		matches := 0
+		for _, cand := range tasks {
+			if cand.ID == wantedID {
+				t = cand
+				matches++
+			}
+		}
+		if matches == 0 {
+			return nil, fmt.Errorf("task id %q not found in %s", wantedID, path)
+		}
+		if matches > 1 {
+			return nil, fmt.Errorf("task id %q is ambiguous in %s", wantedID, path)
+		}
+	} else {
+		t = tasks[0]
+	}
 	t.SourceFile = path
 	if strings.TrimSpace(t.Status) == "" || t.Status == "template" {
 		t.Status = "pending"
@@ -5275,9 +5628,11 @@ func (e *Engine) executeTask(t *Task) {
 			success, err, result := e.executeStepWithRetries(step, ctx)
 			lastErr = err
 			lastResult = result
+			stepSkippedTerminal := false
 			if success {
 				if status, _ := result["status"].(string); status == "skipped" {
 					stepHadSkipped = true
+					stepSkippedTerminal = true
 					stepsSkipped++
 					if !e.subAgent {
 						e.appendResult(t.ID, step.ID, "skip", step.Action)
@@ -5307,6 +5662,11 @@ func (e *Engine) executeTask(t *Task) {
 			}
 
 			e.appendMonitorObservation(journalPath, t.ID, step, iteration, success, result, err)
+			if stepSkippedTerminal {
+				// A hardware-skipped step is terminal: repeating cannot make it
+				// succeed and an unbounded repeat would spin MaxInt32 times.
+				break
+			}
 			if step.Repeat != nil && iteration < iterations && step.Repeat.IntervalSec > 0 &&
 				atomic.LoadInt32(&e.shutdownFlag) == 0 {
 				time.Sleep(time.Duration(step.Repeat.IntervalSec) * time.Second)
@@ -5344,7 +5704,10 @@ func (e *Engine) executeTask(t *Task) {
 
 				// Try spawning sub-agent for blocked task
 				if !e.subAgent && e.shouldSpawnSubAgent("blocked_task") && t.SourceFile != "" {
-					e.spawnSubAgent(t.SourceFile)
+					if spawnErr := e.spawnSubAgent(t.SourceFile, t.ID); spawnErr != nil {
+						log.Printf("⚠️ Failed to spawn sub-agent for %s: %v", t.ID, spawnErr)
+						e.appendResult(t.ID, step.ID, "error", "sub-agent spawn failed: "+spawnErr.Error())
+					}
 				}
 				break
 			}
@@ -5466,16 +5829,108 @@ func (e *Engine) logExperiment(t Task, verdict string) {
 	}
 }
 
-func (e *Engine) spawnSubtasks(parent *Task) {
-	for _, sub := range parent.Subtasks {
-		targetPath := filepath.Join(TasksDir, filepath.Base(sub.File))
-		if _, err := os.Stat(targetPath); err == nil {
+func resolveContainedSubtaskSource(rootAbs, rel string) (string, error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" || strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("invalid subtask file path %q", rel)
+	}
+	if filepath.IsAbs(rel) || hasParentTraversal(rel) {
+		return "", fmt.Errorf("subtask file path %q must be a relative path without traversal", rel)
+	}
+	candidate := filepath.Join(rootAbs, rel)
+	if !isPathWithin(rootAbs, candidate) {
+		return "", fmt.Errorf("subtask file path %q escapes task root", rel)
+	}
+	relPath, err := filepath.Rel(rootAbs, candidate)
+	if err != nil {
+		return "", err
+	}
+	cur := rootAbs
+	for _, part := range strings.Split(relPath, string(filepath.Separator)) {
+		if part == "" || part == "." {
 			continue
 		}
-		if data, err := os.ReadFile(sub.File); err == nil {
-			os.WriteFile(targetPath, data, 0644)
-			log.Printf("📋 Spawned subtask: %s → %s", sub.Name, targetPath)
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return "", fmt.Errorf("subtask file %q: %v", rel, err)
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("subtask file path %q must not contain symlinks", rel)
+		}
+		if cur == candidate && !info.Mode().IsRegular() {
+			return "", fmt.Errorf("subtask file %q is not a regular file", rel)
+		}
+	}
+	return candidate, nil
+}
+
+func (e *Engine) spawnSubtasks(parent *Task) {
+	if parent == nil {
+		return
+	}
+	sourceRoot := TasksDir
+	if strings.TrimSpace(parent.SourceFile) != "" {
+		sourceRoot = filepath.Dir(parent.SourceFile)
+	}
+	rootAbs, err := filepath.Abs(sourceRoot)
+	if err != nil {
+		log.Printf("⚠️ Subtask root invalid: %v", err)
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(rootAbs); err == nil {
+		rootAbs = resolved
+	} else {
+		log.Printf("⚠️ Subtask source root %s rejected: %v", rootAbs, err)
+		return
+	}
+	if err := os.MkdirAll(TasksDir, 0755); err != nil {
+		log.Printf("⚠️ Subtask tasks dir %s: %v", TasksDir, err)
+		return
+	}
+	tasksAbs, err := filepath.Abs(TasksDir)
+	if err != nil {
+		log.Printf("⚠️ Subtask target dir invalid: %v", err)
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(tasksAbs); err == nil {
+		tasksAbs = resolved
+	}
+	for _, sub := range parent.Subtasks {
+		sourcePath, err := resolveContainedSubtaskSource(rootAbs, sub.File)
+		if err != nil {
+			log.Printf("⚠️ Subtask %q rejected: %v", sub.Name, err)
+			continue
+		}
+		base := filepath.Base(strings.TrimSpace(sub.File))
+		if base == "" || base == "." || base == ".." {
+			log.Printf("⚠️ Subtask %q has an invalid target name", sub.Name)
+			continue
+		}
+		targetPath := filepath.Join(tasksAbs, base)
+		if !isPathWithin(tasksAbs, targetPath) {
+			log.Printf("⚠️ Subtask %q target escapes tasks directory", sub.Name)
+			continue
+		}
+		if info, err := os.Lstat(targetPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				log.Printf("⚠️ Subtask target %q is not a regular file; refusing", targetPath)
+			}
+			continue
+		} else if !os.IsNotExist(err) {
+			log.Printf("⚠️ Subtask target stat %s: %v", targetPath, err)
+			continue
+		}
+		data, err := os.ReadFile(sourcePath)
+		if err != nil {
+			log.Printf("⚠️ Subtask %q read failed: %v", sub.Name, err)
+			continue
+		}
+		if err := writeFileAtomic(targetPath, data, 0644); err != nil {
+			log.Printf("⚠️ Subtask %q write failed: %v", sub.Name, err)
+			continue
+		}
+		log.Printf("📋 Spawned subtask: %s → %s", sub.Name, targetPath)
 	}
 }
 
@@ -5909,37 +6364,44 @@ func executeCmdWithTimeout(cmd *exec.Cmd, timeoutSec int) (string, error) {
 		}
 		return buf.String(), err
 	case <-buf.overflow:
-		if cmd.Process != nil {
-			pid := cmd.Process.Pid
-			descendants := collectDescendantPIDs(pid)
-			signalDescendants(descendants, pid, syscall.SIGTERM)
-			select {
-			case <-done:
-			case <-time.After(250 * time.Millisecond):
-				signalDescendants(descendants, pid, syscall.SIGKILL)
-				select {
-				case <-done:
-				case <-time.After(750 * time.Millisecond):
-				}
-			}
-		}
+		terminateCommandTreeAfterGrace(cmd, done, 250*time.Millisecond, 750*time.Millisecond)
 		return buf.String(), fmt.Errorf("output limit exceeded (%d bytes)", MaxCommandOutputBytes)
 	case <-time.After(time.Duration(timeoutSec) * time.Second):
-		if cmd.Process != nil {
-			pid := cmd.Process.Pid
-			descendants := collectDescendantPIDs(pid)
-			signalDescendants(descendants, pid, syscall.SIGTERM)
-			select {
-			case <-done:
-			case <-time.After(500 * time.Millisecond):
-				signalDescendants(descendants, pid, syscall.SIGKILL)
-				select {
-				case <-done:
-				case <-time.After(1 * time.Second):
-				}
-			}
-		}
+		terminateCommandTreeAfterGrace(cmd, done, 500*time.Millisecond, 1*time.Second)
 		return buf.String(), fmt.Errorf("timeout %ds", timeoutSec)
+	}
+}
+
+func terminateCommandTreeAfterGrace(cmd *exec.Cmd, done <-chan error, grace, finalWait time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	descendants := collectDescendantPIDs(pid)
+	signalDescendants(descendants, pid, syscall.SIGTERM)
+	timer := time.NewTimer(grace)
+	exited := false
+	select {
+	case <-done:
+		exited = true
+		// Let the grace period elapse so descendants can handle SIGTERM, then
+		// always escalate even though the direct child has already exited.
+		<-timer.C
+	case <-timer.C:
+	}
+	timer.Stop()
+	// Always SIGKILL the captured process group/descendants after grace. A
+	// leader can exit while background descendants ignore SIGTERM, so skipping
+	// the kill when done fires leaks those descendants.
+	if current := collectDescendantPIDs(pid); len(current) > 0 {
+		descendants = append(descendants, current...)
+	}
+	signalDescendants(descendants, pid, syscall.SIGKILL)
+	if !exited {
+		select {
+		case <-done:
+		case <-time.After(finalWait):
+		}
 	}
 }
 
@@ -6092,10 +6554,14 @@ func (e *Engine) runLoop() {
 func (e *Engine) runSubAgentMode() {
 	e.subAgent = true
 	taskFile := ""
+	taskID := ""
 	resultFile := ""
 	for i, arg := range os.Args {
 		if arg == "--task" && i+1 < len(os.Args) {
 			taskFile = os.Args[i+1]
+		}
+		if arg == "--task-id" && i+1 < len(os.Args) {
+			taskID = os.Args[i+1]
 		}
 		if arg == "--result" && i+1 < len(os.Args) {
 			resultFile = os.Args[i+1]
@@ -6105,7 +6571,7 @@ func (e *Engine) runSubAgentMode() {
 		log.Fatalf("sub-agent requires --task and --result")
 	}
 
-	task, err := loadOneShotTask(taskFile)
+	task, err := loadOneShotTask(taskFile, taskID)
 	if err != nil {
 		log.Fatalf("sub-agent: %v", err)
 	}

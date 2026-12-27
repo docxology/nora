@@ -10,7 +10,7 @@ break `/api/pico/info` and `/ready`.
 
 ## Verified Board State
 
-Current validated boards (2026-08-01):
+Pre-PR deployment snapshot (validated boards, recorded 2026-08-01):
 
 ```text
 boards: two field boards on the local network
@@ -30,6 +30,11 @@ nano-os-agent checksum: c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3e
 dashboard password: <launcher-password>   (set on the board; not written in this repository)
 gateway init timezone: TZ=Europe/Madrid
 ```
+
+These checksums and version labels are a pre-PR deployment snapshot, not
+expected outputs of this PR's patches or rebuilds. In particular `nano-os-agent`
+and `skills/proactive_field_agent/run.py` changed in this PR; verify the
+embedded version string and re-record checksums after installing a new build.
 
 The three disease routes are independent:
 
@@ -243,8 +248,8 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 \
   -o /private/tmp/picoclaw-gateway-riscv64 ./cmd/picoclaw
 ```
 
-The verified deployed build for this change is a stripped, statically linked
-RISC-V ELF executable:
+The pre-PR verified deployed build is a stripped, statically linked RISC-V ELF
+executable:
 
 ```text
 /private/tmp/picoclaw-gateway-riscv64  240231327d8119beb1353dbb37c61a49a76f0236f015eac502de5485acab7607
@@ -256,9 +261,9 @@ also makes proactive proposal decisions fail closed: negated, conflicting, or
 field-outcome replies resolve proposal context and cannot be persisted as an
 acceptance.
 
-This checksum was verified after installation on both boards. Rebuilds may
-legitimately have a different checksum;
-verify the embedded version string and rerun the tests before installation.
+This pre-PR checksum was verified after installation on both boards (2026-08-01).
+Rebuilds may legitimately have a different checksum; verify the embedded
+version string and rerun the tests before installation.
 
 Build nano-os-agent from this repository when the web Task Runner is required:
 
@@ -364,7 +369,9 @@ names and never returns the key values. The keyless path retries the same
 bounded query against DuckDuckGo Lite when the HTML endpoint returns a
 challenge page or no parseable results.
 
-Current deployed checksums:
+Pre-PR deployed checksums (recorded 2026-08-01 before this PR's audit fixes;
+rebuilds will differ for the changed `nano-os-agent` and
+`proactive_field_agent/run.py`):
 
 ```text
 /root/nano-os-agent/nano-os-agent  c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3ed10a8415

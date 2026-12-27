@@ -19,9 +19,13 @@ executor or board integrations.
 
 ## Development checks
 
-Run the checks relevant to your change before opening a pull request:
+Run the checks relevant to your change before opening a pull request. The
+Python tests build the tutorial site, so they import `Markdown` from the
+hashed documentation requirements as well as `pytest`:
 
 ```bash
+python3 -m pip install pytest==8.4.2
+python3 -m pip install --require-hashes --requirement requirements-docs.txt
 python3 -m pytest tests -q
 go test ./...
 go vet ./...

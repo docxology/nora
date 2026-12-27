@@ -64,7 +64,7 @@ class PicoclawProactiveRoutingTest(unittest.TestCase):
             },
             {
                 "status": "success", "mode": "record_decision", "proposal_id": 25,
-                "field_evidence": {"wet": True},
+                "field_evidence": {"wet": True, "written_to_model_database": True},
                 "autonomous_follow_up": {"verdict": "resolved_local"},
             },
         ]) as run_skill:
@@ -192,7 +192,10 @@ class PicoclawProactiveRoutingTest(unittest.TestCase):
                     "options": ["same_day_canopy_check", "leaf_wetness_sensor"],
                 },
             },
-            {"status": "success", "mode": "record_decision", "proposal_id": 25},
+            {
+                "status": "success", "mode": "record_decision", "proposal_id": 25,
+                "field_evidence": {"wet": True, "written_to_model_database": True},
+            },
         ]) as run_skill:
             result = MODULE._proactive_preflight("Ahir al matí estaven mullades")
 
@@ -204,6 +207,112 @@ class PicoclawProactiveRoutingTest(unittest.TestCase):
         observed_date = dt.datetime.fromisoformat(recorded["observed_at"])
         self.assertEqual(observed_date.date(), (dt.datetime.now().astimezone().date() - dt.timedelta(days=1)))
         self.assertEqual(observed_date.hour, 7)
+
+    def test_observed_at_parser_handles_explicit_years_future_dates_and_word_boundaries(self):
+        fixed_now = dt.datetime(2026, 12, 26, 17, 0, tzinfo=dt.timezone.utc)
+        self.assertEqual(
+            MODULE._extract_observed_at("25 de desembre de 2025 estaven humides", now=fixed_now),
+            "2025-12-25T12:00:00+00:00",
+        )
+        self.assertEqual(
+            MODULE._extract_observed_at("30 de desembre estaven humides", now=fixed_now),
+            "2025-12-30T12:00:00+00:00",
+        )
+        self.assertEqual(
+            MODULE._extract_observed_at("December 25, 2025 humides", now=fixed_now),
+            "2025-12-25T12:00:00+00:00",
+        )
+        self.assertIsNone(
+            MODULE._extract_observed_at("2027-01-01 estaven humides", now=fixed_now)
+        )
+        self.assertIsNone(
+            MODULE._extract_observed_at("5 de gener de 2027 estaven humides", now=fixed_now)
+        )
+        self.assertIsNone(
+            MODULE._extract_observed_at("avui a les 20:00 estaven humides", now=fixed_now)
+        )
+        self.assertEqual(
+            MODULE._extract_observed_at("2026-12-20 unitat de mostra", now=fixed_now),
+            "2026-12-20T12:00:00+00:00",
+        )
+        self.assertEqual(
+            MODULE._extract_observed_at("2026-12-20 a la nit", now=fixed_now),
+            "2026-12-20T21:00:00+00:00",
+        )
+        offset_now = dt.datetime(
+            2026, 12, 26, 17, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)),
+        )
+        self.assertEqual(
+            MODULE._extract_observed_at("ahir al matí", now=offset_now),
+            "2026-12-25T07:00:00+02:00",
+        )
+
+    def test_wetness_parser_handles_contractions_and_unrelated_negations(self):
+        for text in (
+            "aren't wet",
+            "isn't wet",
+            "the leaves don't look wet",
+            "les fulles no estan humides",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(MODULE._leaf_wetness_answer(text))
+        for text in ("wet, no doubt", "mullat, sens dubte", "wet, isn't it?"):
+            with self.subTest(text=text):
+                self.assertTrue(MODULE._leaf_wetness_answer(text))
+        for text in (
+            "sense pluja, humides",
+            "sin lluvia, mojadas",
+            "humit",
+            "humida",
+            "humits",
+            "humedo",
+            "humeda",
+            "humedos",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(MODULE._leaf_wetness_answer(text))
+        self.assertIsNone(MODULE._leaf_wetness_answer("sec? no"))
+        self.assertIsNone(MODULE._leaf_wetness_answer("aren't dry"))
+        self.assertIsNone(MODULE._leaf_wetness_answer("wet and dry"))
+        self.assertIsNone(MODULE._leaf_wetness_answer("no doubt, wet and dry"))
+        self.assertIsNone(MODULE._leaf_wetness_answer("humitat alta"))
+
+    def test_wetness_not_stored_is_reported_and_not_routed_as_stored(self):
+        cases = (
+            {"status": "error", "error": "database unavailable"},
+            {"status": "success", "written": False},
+            {"status": "success", "field_evidence": {"wet": True}},
+            {
+                "status": "success",
+                "field_evidence": {"wet": True, "written_to_model_database": False},
+            },
+            {
+                "status": "error", "returncode": 3,
+                "stdout": {"status": "success", "written": True},
+            },
+        )
+        for record_result in cases:
+            with self.subTest(result=record_result):
+                with mock.patch.object(MODULE, "_run_skill", side_effect=[
+                    {"stdout": {"proposal": {"id": 25, "kind": "investigation:leaf_wetness_proxy"}}},
+                    {
+                        "status": "success", "mode": "proposal_context", "proposal_id": 25,
+                        "investigation": {
+                            "topic": "leaf_wetness_proxy",
+                            "options": ["same_day_canopy_check", "leaf_wetness_sensor"],
+                        },
+                    },
+                    record_result,
+                ]) as run_skill:
+                    result = MODULE._proactive_preflight("Si. Están mojados")
+                self.assertEqual(result["route"], "proposal_context")
+                self.assertIs(result["wetness_stored"], False)
+                self.assertEqual(run_skill.call_count, 3)
+                self.assertTrue(any(
+                    item.get("wetness_stored") is False
+                    or item.get("status") == "error"
+                    for item in result["results"]
+                ))
 
     def test_observed_at_parser_handles_explicit_dates_and_ignores_plain_answers(self):
         fixed_now = dt.datetime(2026, 12, 26, 17, 0, tzinfo=dt.timezone.utc)
@@ -279,7 +388,7 @@ class PicoclawProactiveRoutingTest(unittest.TestCase):
             },
             {
                 "status": "success", "mode": "record_decision", "proposal_id": 25,
-                "field_evidence": {"wet": False},
+                "field_evidence": {"wet": False, "written_to_model_database": True},
                 "autonomous_follow_up": {"verdict": "resolved_local"},
             },
         ]) as run_skill:

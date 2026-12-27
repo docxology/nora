@@ -26,6 +26,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 from pathlib import Path
@@ -132,6 +133,17 @@ def as_float(value, default=None):
     except (TypeError, ValueError):
         return default
     return number if math.isfinite(number) else default
+
+
+def as_int(value, default=None):
+    """Finite integer conversion; non-finite or unparsable values use ``default``."""
+    number = as_float(value)
+    if number is None:
+        return default
+    try:
+        return int(number)
+    except (OverflowError, ValueError):
+        return default
 
 
 def parse_moment(value):
@@ -271,7 +283,8 @@ def refresh_policy(connection):
         """
         SELECT analysis,
                COUNT(*) AS findings,
-               SUM(CASE WHEN verdict=? THEN 1 ELSE 0 END) AS material
+               SUM(CASE WHEN verdict=? AND status NOT IN ('refuted','retired')
+                        THEN 1 ELSE 0 END) AS material
         FROM findings
         GROUP BY analysis
         """,
@@ -281,13 +294,26 @@ def refresh_policy(connection):
         """
         SELECT f.analysis AS analysis, COUNT(DISTINCT f.id) AS declined
         FROM findings f JOIN decisions d ON d.finding_id = f.id
-        WHERE f.verdict=? AND d.decision IN ('rejected','corrected')
+        WHERE f.verdict=? AND f.status NOT IN ('refuted','retired')
+          AND d.decision IN ('rejected','corrected')
         GROUP BY f.analysis
         """,
         (VERDICT_MATERIAL,),
     ).fetchall()
+    external_rows = connection.execute(
+        """
+        SELECT analysis, COUNT(*) AS declined
+        FROM decisions
+        WHERE finding_id IS NULL AND analysis IS NOT NULL AND analysis!=''
+          AND decision IN ('rejected','corrected')
+        GROUP BY analysis
+        """
+    ).fetchall()
     declined_by_analysis = {
         row["analysis"]: int(row["declined"] or 0) for row in declined_rows
+    }
+    external_by_analysis = {
+        row["analysis"]: int(row["declined"] or 0) for row in external_rows
     }
     policy = {}
     for row in rows:
@@ -295,19 +321,25 @@ def refresh_policy(connection):
         if findings < POLICY_MIN_ATTEMPTS:
             continue
         material = int(row["material"] or 0)
-        declined = declined_by_analysis.get(row["analysis"], 0)
+        linked = declined_by_analysis.get(row["analysis"], 0)
+        external = external_by_analysis.get(row["analysis"], 0)
+        declined = linked + external
         if material == 0:
             delta = POLICY_MAX_PENALTY
-        elif declined >= material:
-            # It finds things, and the human keeps saying they were not worth
-            # raising. That is evidence about the question, not about the human.
-            delta = POLICY_MAX_PENALTY // 2
         else:
-            share = material / findings
-            delta = int(round(POLICY_MAX_BONUS * min(1.0, share * 2)))
+            # A finding a person declined is not a payoff. Penalise the share
+            # of material findings declined, even when some were kept, so an
+            # analysis that mostly annoys is demoted instead of rewarded.
+            productive = min(1.0, (material / findings) * 2)
+            decline_share = min(1.0, declined / material)
+            delta = int(round(
+                POLICY_MAX_BONUS * productive * (1.0 - decline_share)
+                - abs(POLICY_MAX_PENALTY) * decline_share
+            ))
         policy[row["analysis"]] = {
             "delta": max(POLICY_MAX_PENALTY, min(POLICY_MAX_BONUS, delta)),
             "findings": findings, "material": material, "declined": declined,
+            "external_declined": external,
         }
     meta_set(connection, "analysis_policy", json_text(policy))
     return policy
@@ -372,7 +404,10 @@ def cycle_needed(connection, signature, idle_recheck_seconds=IDLE_RECHECK_SECOND
     last = parse_moment(meta_get(connection, "last_cycle_at"))
     if last is None:
         return True, "no previous cycle"
-    if (moment - last).total_seconds() >= float(idle_recheck_seconds):
+    recheck = as_float(idle_recheck_seconds, IDLE_RECHECK_SECONDS)
+    if recheck is None:
+        recheck = IDLE_RECHECK_SECONDS
+    if (moment - last).total_seconds() >= recheck:
         return True, "idle recheck: some conclusions depend on elapsed time"
     return False, "no new evidence since the last cycle"
 
@@ -439,7 +474,7 @@ def open_question(connection, subject, claim, analysis, params=None, source=SOUR
     params = params or {}
     fingerprint = question_fingerprint(subject, analysis, params)
     # What this analysis has been worth on this board, so far.
-    priority = max(1, min(100, int(priority) + policy_delta(connection, analysis)))
+    priority = max(1, min(100, (as_int(priority, 50) or 50) + policy_delta(connection, analysis)))
     known = connection.execute(
         "SELECT * FROM questions WHERE fingerprint=?", (fingerprint,)
     ).fetchone()
@@ -546,14 +581,17 @@ def due_questions(connection, limit=3, min_interval_seconds=0):
         "ORDER BY priority DESC, COALESCE(last_run_at,'') ASC, id ASC",
         (QUESTION_OPEN,),
     )
+    default_interval = as_float(min_interval_seconds, 0.0) or 0.0
     for row in rows:
         if exploratory is not None and row["id"] == exploratory["id"]:
             continue
         row = question_dict(row)
         interval = as_float(
             (row.get("params") or {}).get("min_interval_seconds"),
-            float(min_interval_seconds or 0),
+            default_interval,
         )
+        if interval is None:
+            interval = default_interval
         last = parse_moment(row.get("last_run_at"))
         if interval <= 0 or last is None or (now - last).total_seconds() >= interval:
             ready.append(row)
@@ -614,7 +652,7 @@ def finding_changed(existing, finding):
         finding.get("window_start"), finding.get("window_end")
     ):
         return True
-    if int(existing["sample_size"] or 0) != int(finding.get("sample_size") or 0):
+    if as_int(existing["sample_size"], 0) != as_int(finding.get("sample_size"), 0):
         return True
     if (existing["open_question"] or None) != (finding.get("open_question") or None):
         return True
@@ -644,8 +682,8 @@ def store_finding(connection, finding):
         finding.get("question_id"), finding.get("subject") or "",
         finding.get("analysis") or "", finding.get("claim") or "",
         finding.get("method") or "", finding.get("window_start"),
-        finding.get("window_end"), int(finding.get("sample_size") or 0),
-        finding.get("verdict"), float(as_float(finding.get("confidence"), 0.0) or 0.0),
+        finding.get("window_end"), as_int(finding.get("sample_size"), 0) or 0,
+        finding.get("verdict"), as_float(finding.get("confidence"), 0.0) or 0.0,
         json_text(finding.get("metrics") or {}),
         json_text(finding.get("limitations") or []),
         json_text(finding.get("options") or []),
@@ -870,10 +908,19 @@ def yaml_scalar(value):
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return "null"
         return str(value)
     text = str(value)
-    if text == "" or any(character in text for character in ":#{}[],&*?|-<>=!%@`\"'\n"):
-        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+    if text == "" or text.strip() != text or any(
+        character in text
+        for character in ":#{}[],&*?|-<>=!%@`\"'\n\r\t\\"
+    ):
+        escaped = (
+            text.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        )
+        return '"' + escaped + '"'
     return text
 
 
@@ -887,11 +934,19 @@ def measurement_task_yaml(finding, spec):
     skill = str(spec.get("skill") or "research_agent")
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", skill):
         raise ValueError(f"unsafe skill name: {skill}")
-    interval = max(MIN_TASK_INTERVAL_SECONDS, int(spec.get("interval_sec") or 604800))
-    iterations = max(1, min(MAX_TASK_ITERATIONS, int(spec.get("max_iterations") or 8)))
+    interval = max(
+        MIN_TASK_INTERVAL_SECONDS,
+        as_int(spec.get("interval_sec"), 604800) or 604800,
+    )
+    iterations = max(
+        1, min(MAX_TASK_ITERATIONS, as_int(spec.get("max_iterations"), 8) or 8),
+    )
     journal = str(spec.get("journal_path") or f"/tmp/monitors/{identifier}.jsonl")
+    journal = journal.replace("\r", " ").replace("\n", " ").strip()
     parameters = dict(spec.get("params") or {})
     parameters.setdefault("skill_name", skill)
+    claim = " ".join(str(finding.get("claim") or "").split())
+    timeout = max(1, as_int(spec.get("timeout"), 120) or 120)
     lines = [
         f"- id: {identifier}",
         f"  name: {yaml_scalar(spec.get('name') or finding.get('claim') or identifier)}",
@@ -900,26 +955,26 @@ def measurement_task_yaml(finding, spec):
         "  status: template",
         f"  # Drafted by research-agent from finding {finding.get('id')}"
         f" ({finding.get('analysis')}), after a human agreed it was worth measuring.",
-        f"  # Question: {str(finding.get('claim') or '')[:160]}",
+        f"  # Question: {claim[:160]}",
         "  steps:",
         "    - id: measure",
         "      action: call_skill",
         "      parameters:",
     ]
     for key, value in sorted(parameters.items()):
-        lines.append(f"        {key}: {yaml_scalar(value)}")
+        lines.append(f"        {yaml_scalar(key)}: {yaml_scalar(value)}")
     lines.extend([
         "      expect:",
         "        status: success",
-        f"      timeout: {int(spec.get('timeout') or 120)}",
+        f"      timeout: {timeout}",
         "      on_fail: continue",
         "      repeat:",
         f"        interval_sec: {interval}",
         f"        max_iterations: {iterations}",
-        f"        journal_path: {journal}",
+        f"        journal_path: {yaml_scalar(journal)}",
         "        continue_on_fail: true",
         "  success_criteria:",
-        f"    - test -f {journal}",
+        f"    - {yaml_scalar('test -f ' + journal)}",
         "",
     ])
     return "\n".join(lines)
@@ -1060,6 +1115,45 @@ def skill_candidate_manifest(finding, spec, sources):
     return "\n".join(lines), name
 
 
+def _safe_draft_path(path):
+    target = Path(os.path.abspath(str(path)))
+    current = Path(target.anchor or "/")
+    for index, part in enumerate(target.parts[1:]):
+        current = current / part
+        if os.path.lexists(current):
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode):
+                if index == 0 and current in {Path("/tmp"), Path("/var")}:
+                    continue
+                raise ValueError(f"draft path must not contain symlinks: {current}")
+            if current != target and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"draft parent is not a directory: {current}")
+            if current == target and not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"draft file is not a regular file: {current}")
+        elif current == target:
+            break
+        else:
+            os.mkdir(current, 0o700)
+    return target
+
+
+def _write_draft_text(path, content):
+    target = _safe_draft_path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"draft file is not a regular file: {target}")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            handle.write(content)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return target
+
+
 def draft_skill_candidate(connection, finding, drafts_dir=None, spec=None):
     """Write an unvalidated candidate skill, sources attached.
 
@@ -1088,8 +1182,7 @@ def draft_skill_candidate(connection, finding, drafts_dir=None, spec=None):
     try:
         content, name = skill_candidate_manifest(finding, spec, sources)
         target = directory / name
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "SKILL.md").write_text(content, encoding="utf-8")
+        _write_draft_text(target / "SKILL.md", content)
     except (OSError, ValueError) as exc:
         return {"drafted": False, "reason": str(exc)}
     return {
@@ -1130,11 +1223,10 @@ def draft_measurement_task(connection, finding, drafts_dir=None, spec=None):
         return {"drafted": False, "reason": "no measurement is defined for this finding"}
     directory = Path(drafts_dir or DEFAULT_DRAFTS_DIR)
     try:
-        directory.mkdir(parents=True, exist_ok=True)
         content = measurement_task_yaml(finding, spec)
         name = re.sub(r"[^a-z0-9_]+", "_", f"study_{finding.get('analysis')}_{finding.get('id')}".lower())
         path = directory / f"{name}.yaml"
-        path.write_text(content, encoding="utf-8")
+        _write_draft_text(path, content)
     except (OSError, ValueError) as exc:
         return {"drafted": False, "reason": str(exc)}
     return {
@@ -1170,15 +1262,17 @@ def widen_source(holder, factor=DEEPER_ANALYSIS_FACTOR):
     """Multiply a source's own record cap by ``factor``."""
     kind = str(holder.get("kind") or "journal")
     if kind == "sqlite":
-        holder["limit"] = int(holder.get("limit") or 2000) * factor
+        holder["limit"] = (as_int(holder.get("limit"), 2000) or 2000) * factor
     elif kind == "glob":
-        holder["limit"] = int(holder.get("limit") or 400) * factor
+        holder["limit"] = (as_int(holder.get("limit"), 400) or 400) * factor
     elif kind in {"skill", "inline"}:
-        holder["limit"] = int(holder.get("limit") or 400) * factor
-        holder["max_lines"] = int(holder.get("max_lines") or 400) * factor
+        holder["limit"] = (as_int(holder.get("limit"), 400) or 400) * factor
+        holder["max_lines"] = (as_int(holder.get("max_lines"), 400) or 400) * factor
     else:
-        holder["max_lines"] = int(holder.get("max_lines") or 400) * factor
-        holder["max_bytes"] = int(holder.get("max_bytes") or 256 * 1024) * factor
+        holder["max_lines"] = (as_int(holder.get("max_lines"), 400) or 400) * factor
+        holder["max_bytes"] = (
+            as_int(holder.get("max_bytes"), 256 * 1024) or 256 * 1024
+        ) * factor
 
 
 def widen_question(connection, question, factor=DEEPER_ANALYSIS_FACTOR):
@@ -1207,7 +1301,7 @@ def widen_question(connection, question, factor=DEEPER_ANALYSIS_FACTOR):
         params,
         source=SOURCE_OPERATOR,
         origin=f"deeper_analysis:{question['id']}",
-        priority=min(100, int(question.get("priority") or 50) + 10),
+        priority=min(100, (as_int(question.get("priority"), 50) or 50) + 10),
     )
 
 
@@ -1246,6 +1340,11 @@ def record_decision(connection, finding_id, decision, option_id=None, note=None,
     finding = finding_by_id(connection, finding_id)
     if not finding:
         return None
+    finding_status = str(finding.get("status") or "open").strip().lower()
+    if finding_status not in {"open", "deferred"}:
+        raise ValueError(
+            f"finding {finding['id']} is {finding_status} and is no longer open"
+        )
     decision = str(decision or "").strip().lower()
     if decision not in DECISIONS:
         raise ValueError("decision must be one of: " + ", ".join(DECISIONS))
@@ -1367,7 +1466,7 @@ def can_autonomously_deepen(question, finding):
 def arm_watch(connection, subject, analysis, trigger_verdicts=(VERDICT_MATERIAL,),
               question_id=None, note=None, armed_by="human", expires_days=180):
     now = iso_now()
-    expires = (utcnow() + dt.timedelta(days=int(expires_days))).isoformat()
+    expires = (utcnow() + dt.timedelta(days=as_int(expires_days, 180) or 180)).isoformat()
     connection.execute(
         """
         INSERT INTO watches(
@@ -1449,19 +1548,28 @@ def load_module(path, name):
 
 
 def discover_pack_paths(pack_dirs):
-    """Find `pack.py` files: one per domain, in any configured directory."""
+    """Find `pack.py` files: one per domain, in any configured directory.
+
+    Symlinked directories and pack files are skipped: discovery must not
+    follow a link out of the configured root into code nobody approved.
+    """
     paths = []
     for directory in pack_dirs:
-        base = Path(directory)
-        if not base.is_dir():
+        raw = str(directory or "").strip()
+        if not raw or raw == ".":
+            continue
+        base = Path(raw)
+        if base.is_symlink() or not base.is_dir():
             continue
         candidate = base / "pack.py"
-        if candidate.is_file():
+        if not candidate.is_symlink() and candidate.is_file():
             paths.append(candidate)
             continue
         for child in sorted(base.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
             nested = child / "pack.py"
-            if child.is_dir() and nested.is_file():
+            if not nested.is_symlink() and nested.is_file():
                 paths.append(nested)
     return paths
 
@@ -1633,6 +1741,21 @@ def cycle(connection, registry, context, budget=None, scanners=(), journal_path=
     """
     limits = dict(DEFAULT_BUDGET)
     limits.update(budget or {})
+    # Direct callers (and JSON parameters) may hand in NaN or Infinity. A
+    # non-finite deadline would disable the cycle's wall-clock bound entirely.
+    for key in ("max_questions", "max_files", "max_lines"):
+        value = as_int(limits.get(key), DEFAULT_BUDGET[key])
+        limits[key] = DEFAULT_BUDGET[key] if value is None else value
+    for key in ("max_seconds", "max_scan_seconds", "min_interval_seconds"):
+        value = as_float(limits.get(key), DEFAULT_BUDGET[key])
+        limits[key] = DEFAULT_BUDGET[key] if value is None else value
+    for key in ("max_pair_checks",):
+        if key in limits:
+            value = as_int(limits[key], None)
+            if value is None:
+                limits.pop(key)
+            else:
+                limits[key] = value
     skip_reason = None
     if limits["max_questions"] <= 0 or limits["max_seconds"] <= 0:
         skip_reason = "no investigation budget"

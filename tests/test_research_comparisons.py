@@ -203,11 +203,65 @@ class PeriodComparisonTest(ComparisonTestCase):
         self.assertIn("absent_this_season", patterns)
         self.assertGreaterEqual(patterns["absent_this_season"]["months"], 4)
 
+    def test_non_finite_comparison_parameters_fall_back_safely(self):
+        self.build()
+        finding = COMPARISONS.period_comparison(self.ctx({
+            "source": self.source("a", "risk"), "key": "risk",
+            "measure": "days_at_or_above", "threshold": 70,
+            "min_coverage": float("nan"), "history_seasons": float("inf"),
+            "season_start_month": float("nan"),
+            "min_anomaly_seasons": float("nan"), "anomaly_z": float("inf"),
+            "material_change": float("nan"),
+        }))
+        self.assertIn(finding["verdict"], {
+            ENGINE.VERDICT_INSUFFICIENT, ENGINE.VERDICT_NOT_MATERIAL,
+            ENGINE.VERDICT_MATERIAL, ENGINE.VERDICT_RESOLVED,
+        })
+        self.assertEqual(
+            COMPARISONS.resolve_side_window(
+                "current_month", dt.date(2026, 12, 3), float("nan"),
+            ),
+            (dt.date(2026, 11, 1), dt.date(2026, 11, 30)),
+        )
+        completeness = COMPARISONS.daily_completeness(self.ctx({
+            "source": self.source("a", "risk"),
+            "window_days": float("nan"), "min_hours": float("inf"),
+            "exclude_recent_days": float("nan"),
+            "material_run_days": float("nan"), "material_share": float("nan"),
+        }))
+        text = ENGINE.json_text(completeness)
+        json.loads(
+            text,
+            parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)),
+        )
+
     def test_early_month_windows_are_not_double_shifted(self):
-        anchor = dt.date(2026, 12, 3)
+        for day in range(1, 10):
+            anchor = dt.date(2026, 12, day)
+            self.assertEqual(
+                COMPARISONS.resolve_side_window("current_month", anchor, 10),
+                (dt.date(2026, 11, 1), dt.date(2026, 11, 30)),
+            )
+            self.assertEqual(
+                COMPARISONS.resolve_side_window("previous_month", anchor, 10),
+                (dt.date(2026, 10, 1), dt.date(2026, 10, 31)),
+            )
+            self.assertEqual(
+                COMPARISONS.resolve_side_window("same_period_previous_year", anchor, 10),
+                (dt.date(2025, 11, 1), dt.date(2025, 11, 30)),
+            )
+            self.assertEqual(
+                COMPARISONS.resolve_side_window("last_days:5", anchor, 10),
+                (anchor - dt.timedelta(days=4), anchor),
+            )
+            self.assertEqual(
+                COMPARISONS.resolve_side_window("season_to_date:11-01", anchor, 10),
+                (dt.date(2026, 11, 1), anchor),
+            )
+        anchor = dt.date(2026, 12, 15)
         self.assertEqual(
             COMPARISONS.resolve_side_window("current_month", anchor, 10),
-            (dt.date(2026, 11, 1), dt.date(2026, 11, 30)),
+            (dt.date(2026, 12, 1), dt.date(2026, 12, 15)),
         )
         self.assertEqual(
             COMPARISONS.resolve_side_window("previous_month", anchor, 10),
@@ -215,15 +269,7 @@ class PeriodComparisonTest(ComparisonTestCase):
         )
         self.assertEqual(
             COMPARISONS.resolve_side_window("same_period_previous_year", anchor, 10),
-            (dt.date(2025, 12, 1), dt.date(2025, 12, 3)),
-        )
-        self.assertEqual(
-            COMPARISONS.resolve_side_window("last_days:5", anchor, 10),
-            (dt.date(2026, 11, 29), dt.date(2026, 12, 3)),
-        )
-        self.assertEqual(
-            COMPARISONS.resolve_side_window("season_to_date:11-01", anchor, 10),
-            (dt.date(2026, 11, 1), dt.date(2026, 12, 3)),
+            (dt.date(2025, 12, 1), dt.date(2025, 12, 15)),
         )
 
 
@@ -261,7 +307,7 @@ class ExplainDifferenceTest(ComparisonTestCase):
 
     def test_heat_that_stops_the_index_is_found_as_the_cause(self):
         rows = []
-        for index, day in enumerate(days(dt.date(2026, 6, 1), dt.date(2026, 9, 28))):
+        for index, day in enumerate(days(dt.date(2026, 4, 1), dt.date(2026, 9, 28))):
             # Both sites are warm enough every day; the inland site has a hot
             # day in three and the index does not rise on those days.
             rows.append(("coast", day.isoformat(), 90.0, 8, 0, 24))
@@ -387,6 +433,66 @@ class ExplainDifferenceTest(ComparisonTestCase):
         self.assertEqual(metrics["sides"]["inland"]["coverage"], 0.5)
         self.assertIn("inland", metrics["low_coverage_sides"])
         self.assertEqual(metrics["completeness"]["inland"]["incomplete_days"], 14)
+
+    def test_missing_leading_days_in_seasons_count_against_the_declared_window(self):
+        rows = []
+        for day in days(dt.date(2026, 4, 1), dt.date(2026, 6, 30)):
+            rows.append(("this", day.isoformat(), 90.0, 0, 0, 24))
+        for day in days(dt.date(2025, 4, 21), dt.date(2025, 6, 30)):
+            rows.append(("last", day.isoformat(), 90.0, 0, 0, 24))
+        self.insert(rows)
+        params = self.params(
+            comparison="seasons", drivers=[], coverage={}, anchor_day="2026-06-30",
+            sides=[
+                {"name": "this", "window": "season_to_date:04-01",
+                 "outcome": self.source("this", "risk")},
+                {"name": "last", "window": "season_to_date:04-01", "shift_years": -1,
+                 "outcome": self.source("last", "risk")},
+            ],
+        )
+        finding = COMPARISONS.explain_difference(self.ctx(params))
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_INSUFFICIENT)
+        metrics = finding["metrics"]
+        self.assertEqual(metrics["cause"], "incomplete_coverage")
+        self.assertEqual(metrics["low_coverage_sides"], ["last"])
+        last = metrics["sides"]["last"]
+        self.assertEqual(last["start"], "2025-04-01")
+        self.assertEqual(last["calendar_days"], 91)
+        self.assertEqual(last["days"], 71)
+        self.assertEqual(last["missing_days"], 20)
+        self.assertLess(last["coverage"], 0.8)
+
+    def test_equal_count_disjoint_recomputation_is_still_a_mismatch(self):
+        rows = []
+        for index, day in enumerate(days(dt.date(2026, 9, 1), dt.date(2026, 9, 28))):
+            rows.append(("board", day.isoformat(),
+                         90.0 if index % 2 == 0 else 10.0, 8, 0, 24))
+            rows.append(("archive", day.isoformat(), 10.0, 8, 0, 24))
+            rows.append(("recomputed", day.isoformat(),
+                         90.0 if index % 2 else 10.0, 8, 0, 24))
+        self.insert(rows)
+        params = self.params(
+            comparison="record_vs_archive", drivers=[], coverage={},
+            sides=[
+                {"name": "board", "window": "current_month",
+                 "outcome": self.source("board", "risk"),
+                 "reference_outcome": self.source("recomputed", "risk")},
+                {"name": "archive", "window": "current_month",
+                 "outcome": self.source("archive", "risk")},
+            ],
+        )
+        finding = COMPARISONS.explain_difference(self.ctx(params))
+        metrics = finding["metrics"]
+        self.assertEqual(metrics["cause"], "recomputation_mismatch")
+        self.assertEqual(metrics["recomputation_mismatch_sides"], ["board"])
+        reference = metrics["references"]["board"]
+        self.assertFalse(reference["consistent"])
+        self.assertEqual(reference["observed_outcome_days"], 14)
+        self.assertEqual(reference["reference_outcome_days"], 14)
+        self.assertEqual(reference["outcome_days_difference"], 0)
+        self.assertEqual(reference["share_difference"], 0.0)
+        self.assertEqual(len(reference["missed_days"]), 14)
+        self.assertEqual(len(reference["extra_days"]), 14)
 
     def test_independent_recomputation_difference_is_quantified_and_causes_a_mismatch(self):
         rows = []
@@ -764,6 +870,31 @@ class ImportOrderTest(unittest.TestCase):
 
 
 class DailyCompletenessTest(ComparisonTestCase):
+    def test_multi_year_tail_reaching_window_start_still_shows_leading_outage(self):
+        journal = self.root / "multi-year.jsonl"
+        lines = []
+        for day in days(dt.date(2025, 12, 1), dt.date(2026, 9, 28)):
+            if dt.date(2026, 8, 14) <= day <= dt.date(2026, 8, 23):
+                continue
+            for hour in range(24):
+                moment = dt.datetime.combine(day, dt.time(hour), dt.timezone.utc)
+                lines.append(json.dumps({
+                    "timestamp": moment.isoformat(), "value": 20.0,
+                }))
+        journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        finding = COMPARISONS.daily_completeness(self.ctx({
+            "source": {
+                "kind": "journal", "path": str(journal),
+                "max_bytes": 120 * 1024,
+            },
+            "window_days": 45, "exclude_recent_days": 2,
+        }))
+        metrics = finding["metrics"]
+        self.assertFalse(metrics["read_truncated"])
+        self.assertEqual(metrics["days"], 45)
+        self.assertGreaterEqual(metrics["incomplete_days"], 10)
+        self.assertGreaterEqual(metrics["empty_days"], 10)
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_MATERIAL)
     def readings(self):
         return {
             "kind": "sqlite", "path": str(self.path), "table": "readings",

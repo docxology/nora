@@ -13,6 +13,14 @@ from pathlib import Path
 
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
 
 
@@ -65,10 +73,6 @@ def split_env(name):
     return [part.strip() for part in parts if part.strip()]
 
 
-def _real_path(value):
-    return Path(value).resolve(strict=False)
-
-
 def _inside(path, root):
     try:
         path.relative_to(root)
@@ -77,47 +81,168 @@ def _inside(path, root):
         return False
 
 
-def _broad_roots():
-    roots = {str(_real_path("/")), str(_real_path("/tmp")), str(_real_path(tempfile.gettempdir()))}
-    workspace = [Path("/root/.picoclaw/workspace")]
+def _lexical(value):
+    path = Path(str(value))
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return Path(os.path.normpath(str(path)))
+
+
+def _has_symlink(path, anchor):
+    path = Path(path)
+    anchor = Path(anchor)
+    if not (path == anchor or anchor in path.parents):
+        return True
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        if current == anchor or current.parent == current:
+            break
+        current = current.parent
+    return False
+
+
+def _has_root_symlink(path):
+    path = Path(path)
+    current = Path("/")
+    for index, part in enumerate(path.parts[1:], start=1):
+        current = current / part
+        if os.path.islink(current):
+            if index == 1:
+                continue
+            return True
+    return False
+
+
+def _system_temp_link(path):
+    path = Path(path)
+    allowed = {Path("/tmp"), Path("/private/tmp")}
+    if path not in allowed:
+        return False
+    return os.path.realpath(path) in {str(item) for item in allowed}
+
+
+def _usable_directory(path):
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    if not os.path.islink(path):
+        return True
+    return _system_temp_link(path)
+
+
+def _broad_paths():
+    paths = ["/", "/tmp", tempfile.gettempdir(), "/root/.picoclaw/workspace"]
     for raw in split_env("PICOCLAW_HOME"):
-        workspace.append(Path(raw) / "workspace")
-    for raw in workspace:
-        roots.add(str(_real_path(raw)))
-    for raw in split_env("NORA_STATE_DIR"):
-        roots.add(str(_real_path(raw)))
+        paths.append(str(Path(raw) / "workspace"))
+    paths.extend(split_env("NORA_STATE_DIR"))
     home = os.environ.get("HOME")
     if home:
-        roots.add(str(_real_path(home)))
+        paths.append(home)
+    return paths
+
+
+def _broad_roots():
+    roots = set()
+    for raw in _broad_paths():
+        if not raw:
+            continue
+        try:
+            lexical = _lexical(raw)
+        except Exception:
+            continue
+        roots.add(str(lexical))
+        roots.add(str(lexical.resolve(strict=False)))
+    return roots
+
+
+def _sensitive_roots():
+    roots = []
+
+    def add(raw):
+        if not raw:
+            return
+        try:
+            lexical = _lexical(raw)
+        except Exception:
+            return
+        for variant in (lexical, lexical.resolve(strict=False)):
+            if variant not in roots:
+                roots.append(variant)
+
+    add("/root/.picoclaw/workspace")
+    for raw in split_env("PICOCLAW_HOME"):
+        add(Path(raw) / "workspace")
+    for raw in split_env("NORA_STATE_DIR"):
+        add(raw)
+    for raw in split_env("NORA_SKILLS_DIR"):
+        add(raw)
+    add(Path(__file__).resolve().parents[1])
     return roots
 
 
 def outbox_roots():
-    """Return (raw_root, real_root, allow_equal) for dedicated outbox roots."""
+    """Return (root, anchor, allow_equal, state_root) for dedicated outbox roots."""
     roots = []
+    broad = _broad_roots()
+    sensitive = _sensitive_roots()
 
-    def add(raw, allow_equal=True, state_root=False):
+    def add(raw, anchor=None, allow_equal=True, state_root=False):
         if not raw or not str(raw).strip():
             return
-        path = Path(str(raw).strip())
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        root = (str(path), str(_real_path(path)), allow_equal, state_root)
-        if root not in roots:
-            roots.append(root)
+        try:
+            root = _lexical(raw)
+            anchor_path = _lexical(anchor if anchor else raw)
+        except Exception:
+            return
+        if root == Path("/") or anchor_path == Path("/"):
+            return
+        if not (root == anchor_path or anchor_path in root.parents):
+            return
+        if _has_root_symlink(root) or _has_symlink(root, anchor_path):
+            return
+        if not state_root:
+            if str(root) in broad or str(root.resolve(strict=False)) in broad:
+                return
+            for blocked in sensitive:
+                if root == blocked or blocked in root.parents:
+                    return
+        record = (str(root), str(anchor_path), allow_equal, state_root)
+        if record not in roots:
+            roots.append(record)
 
     for var in ("PICOCLAW_OUTBOX", "NORA_OUTBOX_DIR"):
         for raw in split_env(var):
             add(raw)
     add("/tmp/picoclaw_outbox")
-    add(os.path.join(tempfile.gettempdir(), "picoclaw_outbox"))
     for raw in split_env("NORA_STATE_DIR"):
-        add(raw, allow_equal=True, state_root=True)
+        add(raw, anchor=raw, allow_equal=True, state_root=True)
     return roots
 
 
 def trusted_roots(extra=()):
     roots = []
+    seen = set()
+
+    def add(raw, anchor=None):
+        if not raw or not str(raw).strip():
+            return
+        try:
+            root = _lexical(raw)
+            anchor_path = _lexical(anchor if anchor else raw)
+        except Exception:
+            return
+        if root == Path("/") or anchor_path == Path("/"):
+            return
+        if not (root == anchor_path or anchor_path in root.parents):
+            return
+        if _has_root_symlink(root) or _has_symlink(root, anchor_path):
+            return
+        if str(root) not in seen:
+            seen.add(str(root))
+            roots.append(str(root))
+
     for var in (
         "NORA_TRUSTED_ROOTS",
         "NORA_MEDIA_DIR",
@@ -127,132 +252,128 @@ def trusted_roots(extra=()):
         "PICOCLAW_OUTBOX",
         "NORA_OUTBOX_DIR",
     ):
-        roots.extend(split_env(var))
-    roots.append("/tmp/picoclaw_outbox")
-    roots.append(os.path.join(tempfile.gettempdir(), "picoclaw_outbox"))
-    roots.append(os.path.join(tempfile.gettempdir(), "nora"))
-    roots.extend(str(item) for item in extra if item)
-    resolved = []
-    for root in roots:
-        real = str(_real_path(root))
-        if real not in resolved:
-            resolved.append(real)
-    return resolved
+        for raw in split_env(var):
+            add(raw)
+    add("/tmp/picoclaw_outbox")
+    add("/tmp/nora")
+    for item in extra:
+        if item:
+            add(str(item))
+    return roots
 
 
 def resolve_outbox(raw):
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or "\n" in raw or "\r" in raw:
         raise ValueError("outbox_dir is required")
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    if ".." in candidate.parts:
+    candidate_raw = Path(raw)
+    if not candidate_raw.is_absolute():
+        candidate_raw = Path.cwd() / candidate_raw
+    if ".." in candidate_raw.parts:
         raise ValueError("outbox_dir must not contain '..'")
-    if os.path.islink(candidate):
-        raise ValueError("outbox_dir must not be a symlink")
-    resolved = candidate.resolve(strict=False)
+    candidate = Path(os.path.normpath(str(candidate_raw)))
+    if candidate == Path("/"):
+        raise ValueError("outbox_dir must not be a shared root directory")
+    if os.path.islink(candidate) or _has_root_symlink(candidate):
+        raise ValueError("outbox_dir must not contain symlinks")
     broad = _broad_roots()
-    if str(resolved) in broad:
+    if str(candidate) in broad or str(candidate.resolve(strict=False)) in broad:
         raise ValueError("outbox_dir must not be a shared root directory")
     matched = None
-    for raw_root, real_root, allow_equal, state_root in outbox_roots():
-        real_path = Path(real_root)
-        if real_root in broad and not state_root:
+    for record in outbox_roots():
+        root_s, anchor_s, allow_equal, state_root = record
+        root = Path(root_s)
+        if not _inside(candidate, root):
             continue
-        if os.path.islink(raw_root):
+        if candidate == root and not allow_equal:
             continue
         if state_root:
-            if resolved == real_path or not _inside(resolved, real_path):
+            if candidate == root:
                 continue
-            relative = resolved.relative_to(real_path)
+            relative = candidate.relative_to(root)
             if not relative.parts or relative.parts[0] not in {"delivery", "outbox"}:
                 continue
-        elif resolved != real_path and not _inside(resolved, real_path):
-            continue
-        elif resolved == real_path and not allow_equal:
-            continue
-        matched = (raw_root, real_root)
+        matched = record
         break
     if matched is None:
         raise ValueError("outbox_dir is outside the dedicated outbox roots")
-    raw_root, real_root = matched
-    for root_variant in (raw_root, real_root):
-        try:
-            relative = candidate.relative_to(root_variant)
-        except ValueError:
-            continue
-        current = Path(root_variant)
-        for part in relative.parts:
-            current = current / part
-            if os.path.islink(current):
-                raise ValueError(f"outbox_dir must not contain symlinks: {current}")
-        break
-    return resolved, matched
+    root_s, anchor_s, allow_equal, state_root = matched
+    root = Path(root_s)
+    anchor = Path(anchor_s)
+    if _has_symlink(candidate, anchor) or _has_symlink(root, anchor):
+        raise ValueError("outbox_dir must not contain symlinks")
+    return candidate, matched
 
 
 def resolve_trusted(raw, roots, label):
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or "\n" in raw or "\r" in raw:
         raise ValueError(f"{label} is required")
-    candidate = Path(raw)
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    if ".." in candidate.parts:
+    candidate_raw = Path(raw)
+    if not candidate_raw.is_absolute():
+        candidate_raw = Path.cwd() / candidate_raw
+    if ".." in candidate_raw.parts:
         raise ValueError(f"{label} must not contain '..'")
-    if os.path.islink(candidate):
-        raise ValueError(f"{label} must not be a symlink")
-    resolved = candidate.resolve(strict=False)
-    real_roots = [Path(root).resolve(strict=False) for root in roots]
+    candidate = Path(os.path.normpath(str(candidate_raw)))
+    if candidate == Path("/"):
+        raise ValueError(f"{label} is outside the trusted directories")
+    if os.path.islink(candidate) or _has_root_symlink(candidate):
+        raise ValueError(f"{label} must not contain symlinks")
     matched = None
-    for root, real_root in zip(roots, real_roots):
-        if resolved == real_root or real_root in resolved.parents:
-            matched = real_root
-            # Reject symlinked components between the lexical root and target.
-            root_path = Path(root)
-            if root_path.is_absolute() and (
-                candidate == root_path or root_path in candidate.parents
-            ):
-                current = candidate
-                while current != root_path and root_path in current.parents:
-                    if os.path.islink(current):
-                        raise ValueError(f"{label} must not contain symlinks")
-                    current = current.parent
+    for root in roots:
+        root_path = Path(str(root))
+        if candidate == root_path or root_path in candidate.parents:
+            matched = root_path
+            if _has_symlink(candidate, root_path):
+                raise ValueError(f"{label} must not contain symlinks")
             break
     if matched is None:
         raise ValueError(f"{label} is outside the trusted directories")
-    return resolved
+    return candidate
 
 
 def prepare_outbox(raw):
-    outbox, _ = resolve_outbox(raw)
-    if os.path.lexists(outbox):
-        info = os.lstat(outbox)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise ValueError("outbox_dir must be a real directory")
-    else:
-        missing = []
-        parent = outbox.parent
-        while not os.path.lexists(parent) and parent != parent.parent:
-            missing.append(parent)
-            parent = parent.parent
-        if os.path.islink(parent) or not parent.is_dir():
-            raise ValueError("outbox_dir parent must be a real directory")
-        for directory in reversed(missing):
-            try:
-                os.mkdir(directory, 0o700)
-                os.chmod(directory, 0o700)
-            except FileExistsError:
-                pass
+    outbox, matched = resolve_outbox(raw)
+    root_s, anchor_s, allow_equal, state_root = matched
+    anchor = Path(anchor_s)
+    if _has_symlink(outbox, anchor):
+        raise ValueError("outbox_dir must not contain symlinks")
+    start = anchor
+    missing = []
+    while not os.path.lexists(start) and start.parent != start:
+        missing.append(start)
+        start = start.parent
+    if not _usable_directory(start):
+        raise ValueError("outbox_dir parent must be a real directory")
+    directories = list(reversed(missing))
+    if anchor not in directories:
+        directories.append(anchor)
+    if outbox != anchor:
+        current = anchor
+        for part in outbox.relative_to(anchor).parts:
+            current = current / part
+            directories.append(current)
+    for directory in directories:
+        if os.path.lexists(directory):
             info = os.lstat(directory)
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
                 raise ValueError("outbox_dir must be a real directory")
+            continue
+        if not _usable_directory(directory.parent):
+            raise ValueError("outbox_dir parent must be a real directory")
         try:
-            os.mkdir(outbox, 0o700)
-            os.chmod(outbox, 0o700)
+            os.mkdir(directory, 0o700)
+            os.chmod(directory, 0o700)
         except FileExistsError:
             pass
-        info = os.lstat(outbox)
+        info = os.lstat(directory)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise ValueError("outbox_dir must be a real directory")
+    final_info = os.lstat(outbox)
+    if stat.S_ISLNK(final_info.st_mode) or not stat.S_ISDIR(final_info.st_mode):
+        raise ValueError("outbox_dir must be a real directory")
+    if final_info.st_uid != os.geteuid():
+        raise ValueError("outbox_dir must be owned by the current user")
+    if final_info.st_mode & 0o022:
+        raise ValueError("outbox_dir must not be group/world writable")
     roots = trusted_roots(extra=(str(outbox),))
     return outbox, roots
 
@@ -277,7 +398,7 @@ def resolve_media_source(raw, outbox, roots):
 
 
 def find_recent_duplicate(outbox, dedupe_key, window_minutes):
-    if not dedupe_key or not os.path.isdir(outbox):
+    if not dedupe_key or window_minutes <= 0 or not os.path.isdir(outbox):
         return None
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=window_minutes)
     for name in sorted(os.listdir(outbox), reverse=True):
@@ -373,6 +494,9 @@ def main():
         input_media = params.get("media") or params.get("attachments") or []
         if not isinstance(input_media, list):
             raise ValueError("media must be a list")
+        for item in input_media:
+            if not isinstance(item, dict):
+                raise ValueError("media entries must be JSON objects")
         plot_path = str(params.get("plot_path") or "")
         image_path = str(params.get("image_path") or plot_path)
         channel = str(params.get("channel") or "picoclaw_telegram")
@@ -395,7 +519,25 @@ def main():
         )
         meta = params.get("meta") if isinstance(params.get("meta"), dict) else {}
         meta = dict(meta)
+        audience_values = []
+        for candidate in (params.get("audience"), meta.get("audience")):
+            if candidate is None:
+                continue
+            if not isinstance(candidate, str):
+                raise ValueError("audience must be 'person' or 'broadcast'")
+            norm = candidate.strip().lower()
+            if not norm:
+                continue
+            if norm not in {"person", "broadcast"}:
+                raise ValueError(f"unsupported audience: {norm!r}")
+            audience_values.append(norm)
+        if len(set(audience_values)) > 1:
+            raise ValueError("conflicting audience markers")
+        if audience_values:
+            meta["audience"] = audience_values[0]
         for key in meta_keys:
+            if key == "audience":
+                continue
             if key in params:
                 meta[key] = params.get(key)
 
@@ -405,8 +547,6 @@ def main():
 
         validated_media = []
         for item in input_media:
-            if not isinstance(item, dict):
-                continue
             source_raw = item.get("path") or item.get("source_path")
             source = resolve_media_source(source_raw, None, roots)
             if source:
@@ -421,7 +561,19 @@ def main():
         if validated_image:
             media_sources.append(str(validated_image))
         dedupe_key = dedupe_key_for(title, message, channel, media_sources)
-        dedupe_minutes = int(params.get("dedupe_minutes") or os.environ.get("PICOCLAW_NOTIFY_DEDUPE_MINUTES", "360"))
+        raw_dedupe = params.get("dedupe_minutes")
+        if raw_dedupe is None or raw_dedupe == "":
+            raw_dedupe = os.environ.get("PICOCLAW_NOTIFY_DEDUPE_MINUTES", "360")
+        if raw_dedupe is None or raw_dedupe == "":
+            raw_dedupe = "360"
+        if isinstance(raw_dedupe, bool):
+            raise ValueError("dedupe_minutes must be a non-negative integer")
+        try:
+            dedupe_minutes = int(raw_dedupe)
+        except (TypeError, ValueError):
+            raise ValueError("dedupe_minutes must be a non-negative integer")
+        if dedupe_minutes < 0:
+            raise ValueError("dedupe_minutes must be a non-negative integer")
         duplicate = find_recent_duplicate(str(outbox), dedupe_key, dedupe_minutes)
         if duplicate:
             duplicate_path, duplicate_payload = duplicate
@@ -489,9 +641,7 @@ def main():
                         "path": str(attached_display),
                         "source_path": str(source),
                         "caption": item_caption,
-                        "mime_type": (item or {}).get("mime_type") or (
-                            "image/png" if ext == ".png" else "image/jpeg"
-                        ),
+                        "mime_type": MIME_TYPES.get(ext, "application/octet-stream"),
                         "exists": os.path.exists(attached_path),
                         **(
                             {"disease": item.get("disease")}

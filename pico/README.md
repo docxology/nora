@@ -54,9 +54,12 @@ in this order:
 
 Before sending the bearer token, `picoclaw.py` verifies that the listener on the
 gateway port matches the running gateway: the PID file
-(`/root/.picoclaw/.picoclaw.pid`) must name a live picoClaw process, `/health`
-must report that same PID, and on Linux the process must own the listening
-socket. If verification fails, the client refuses to send credentials.
+(`/root/.picoclaw/.picoclaw.pid`) must be a regular file owned by the gateway
+user and not group/world-writable, name a live picoClaw process, `/health`
+must report that same PID (and nonce/start-time metadata when the gateway
+exposes it), and on Linux the process must own the exact listening socket for
+the host, address family and port. Verification fails closed when `/proc` or
+`/proc/net/tcp` is unavailable, and the client refuses to send credentials.
 
 ## Runtime files
 
@@ -68,7 +71,10 @@ Overrides `PICOCLAW_DEBUG_CONTEXT`, `PICOCLAW_DEBUG_STARTUP`,
 `PICOCLAW_GATEWAY_LOG` and `PICOCLAW_TASK_DIR` are supported for deployments
 that provide their own private directory.
 
-Skill subprocesses run outside the asyncio event loop, their frontmatter
+Skill subprocesses run outside the asyncio event loop, receive only a scrubbed
+environment (never gateway tokens or API secrets), and are killed as a process
+tree including `setsid` descendants when a timeout or task cancellation fires.
+Their frontmatter
 timeouts are clamped to `PICOCLAW_SKILL_TIMEOUT_MAX_SECONDS` (default 60 s), and
 stdout/stderr are bounded to `PICOCLAW_SKILL_OUTPUT_MAX_BYTES` per stream
 (default 65536 bytes) with an explicit truncation marker.

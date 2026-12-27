@@ -19,6 +19,9 @@ parameters:
   - name: capture
     type: boolean
     default: false
+  - name: threshold
+    type: number
+    default: 0.5
 returns:
   - status
   - detections
@@ -59,11 +62,22 @@ Or for capture+analyze pipeline:
 ```
 
 ## Parameters
-- `mode`, `image_path`, `capture` as above.
+- `mode`, `image_path`, `capture` as above. When `capture` is false and
+  `image_path` is omitted, the default `/tmp/capture.jpg` is used instead of
+  implicitly switching to the capture pipeline.
+- `threshold` (optional) is validated as a finite number and forwarded to the
+  selected engine payload.
 - `model_path` is read and forwarded to both the inference and pipeline engines;
   the default is `/root/cvitek-tdl-sdk-sg200x/cvimodel/scrfd_768_432_int8_1x.cvimodel`.
-  A missing model file returns `status: "error"` and exits nonzero before
-  invoking an engine.
+- Path confinement: `image_path` must be an absolute ASCII path under the
+  configured media roots plus legacy capture files; `model_path` must resolve
+  under the configured media roots plus `/root/models`, `/root/libs_patch`,
+  `/root/cvitek-tdl-sdk-sg200x/cvimodel`, or `NORA_MODEL_DIRS`. Relative paths,
+  `--`-style option values, `..` traversal, symlink escapes, and missing or
+  non-regular files return `status: "error"` JSON and exit nonzero.
+- Malformed JSON, non-object JSON, invalid thresholds, and invalid mode strings
+  also return JSON errors with a nonzero exit code before any engine runs.
+- `threshold` is forwarded in the engine JSON payload when supplied.
 
 ## Engine discovery and exit behavior
 - The Python wrapper is POSIX `sh` (no bash/BASH_SOURCE dependency).

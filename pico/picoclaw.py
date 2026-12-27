@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import ipaddress
 import json
 import logging
 import math
@@ -25,6 +26,10 @@ except ImportError:  # pragma: no cover - board image ships websockets
     websockets = None
 
 logger = logging.getLogger(__name__)
+# websockets debug records include Authorization headers; never enable those
+# by importing the client. config.setup_logging() also enforces this globally.
+logging.getLogger("websockets").setLevel(logging.WARNING)
+logging.getLogger("websockets.client").setLevel(logging.WARNING)
 
 GATEWAY_HOST = "127.0.0.1"
 GATEWAY_PORT = 18790
@@ -35,13 +40,93 @@ SECURITY_YML_PATH = Path(os.environ.get("PICOCLAW_SECURITY_YML", "/root/.picocla
 PID_FILE_PATH = Path(os.environ.get("PICOCLAW_PID_FILE", "/root/.picoclaw/.picoclaw.pid"))
 
 
+_SHARED_DIRS = frozenset(("/", "/tmp", "/var/tmp", "/dev/shm", "/run"))
+
+
+def _normalize_private_path(path: Path) -> Path:
+    """Reject relative/ambiguous overrides and shared-directory roots."""
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise PermissionError(f"invalid private path: {path!r}") from exc
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise PermissionError(f"invalid private path: {path!r}")
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise PermissionError(f"private path must be absolute: {path}")
+    if any(part in {".", ".."} for part in candidate.parts):
+        raise PermissionError(f"private path must not contain '.' or '..': {path}")
+    normalized = re.sub(r"/{2,}", "/", os.path.normpath(raw))
+    if normalized in _SHARED_DIRS:
+        raise PermissionError(f"refusing to use shared directory as private path: {path}")
+    return Path(normalized)
+
+
+def _owner_allowed(info: os.stat_result) -> bool:
+    return info.st_uid in {os.geteuid(), 0}
+
+
+def _validate_private_dir_info(path: Path, info: os.stat_result) -> None:
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"refusing non-directory or symlink private dir: {path}")
+    if not _owner_allowed(info):
+        raise PermissionError(f"refusing private dir owned by another user: {path}")
+    if info.st_mode & 0o022:
+        raise PermissionError(f"refusing group/world-writable private dir: {path}")
+
+
+def _system_temp_parent(parent: Path) -> bool:
+    """Allow a private child under the standard sticky system temp dirs."""
+    try:
+        raw = os.path.normpath(os.path.abspath(str(parent)))
+        resolved = Path(os.path.realpath(raw))
+    except OSError:
+        return False
+    if raw not in {"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"}:
+        return False
+    if resolved not in {Path("/tmp"), Path("/var/tmp"), Path("/private/tmp"), Path("/private/var/tmp")}:
+        return False
+    try:
+        info = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or not (info.st_mode & stat.S_ISVTX):
+        return False
+    return info.st_uid in {0, os.geteuid()}
+
+
+def _validate_private_parent(path: Path) -> None:
+    _normalize_private_path(path)
+    parent = path.parent
+    if not parent.exists():
+        ensure_private_dir(parent)
+        return
+    try:
+        info = os.lstat(parent)
+    except OSError as exc:
+        raise PermissionError(f"unsafe parent directory for private file: {parent}") from exc
+    if _system_temp_parent(parent):
+        return
+    # A user-owned cache/home parent (for example ~/.cache created under
+    # umask 0002) is safe for creating a 0700 child as long as it is not
+    # world-writable and is not a symlink.
+    if (
+        not stat.S_ISLNK(info.st_mode)
+        and stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not (info.st_mode & 0o002)
+    ):
+        return
+    _validate_private_dir_info(parent, info)
+
+
 def default_runtime_dir() -> Path:
     override = os.environ.get("PICOCLAW_RUNTIME_DIR", "").strip()
     if override:
-        return Path(override)
+        return _normalize_private_path(Path(override))
     xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg_runtime:
-        return Path(xdg_runtime) / "picoclaw"
+        return _normalize_private_path(Path(xdg_runtime) / "picoclaw")
     return Path.home() / ".cache" / "picoclaw"
 
 
@@ -50,44 +135,57 @@ GATEWAY_LOG_PATH = Path(os.environ.get("PICOCLAW_GATEWAY_LOG") or RUNTIME_DIR / 
 
 
 def _ensure_not_special_parent(path: Path) -> None:
-    if str(path) in {"/", "/tmp", "/var/tmp"}:
-        raise PermissionError(f"refusing to use shared directory as private runtime dir: {path}")
+    _normalize_private_path(path)
 
 
 def ensure_private_dir(path: Path) -> Path:
-    path = Path(path)
-    _ensure_not_special_parent(path)
+    path = _normalize_private_path(Path(path))
+    _validate_private_parent(path)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.mkdir(mode=0o700)
         os.chmod(path, 0o700)
         return path
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise PermissionError(f"refusing non-directory or symlink private dir: {path}")
-    os.chmod(path, 0o700)
+    _validate_private_dir_info(path, info)
+    if info.st_uid == os.geteuid():
+        os.chmod(path, 0o700)
     return path
 
 
 def _prepare_private_parent(path: Path) -> None:
-    parent = Path(path).parent
-    if not parent.exists():
-        ensure_private_dir(parent)
-        return
-    info = os.lstat(parent)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise PermissionError(f"refusing unsafe parent directory for private file: {parent}")
+    _validate_private_parent(path)
 
 
 def _open_private_file(path: Path, flags: int):
-    path = Path(path)
+    path = _normalize_private_path(Path(path))
     _prepare_private_parent(path)
+    existed = path.exists()
+    if existed:
+        try:
+            current = os.lstat(path)
+        except OSError as exc:
+            raise PermissionError(f"unsafe private file: {path}") from exc
+        if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+            raise PermissionError(f"refusing non-regular or symlink private file: {path}")
+        if not _owner_allowed(current):
+            raise PermissionError(f"refusing private file owned by another user: {path}")
+        if current.st_mode & 0o022:
+            raise PermissionError(f"refusing group/world-writable private file: {path}")
     flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f"refusing non-regular private file: {path}")
+        if not _owner_allowed(info):
+            raise PermissionError(f"refusing private file owned by another user: {path}")
+        if info.st_mode & 0o022:
+            raise PermissionError(f"refusing group/world-writable private file: {path}")
         os.fchmod(fd, 0o600)
-    except OSError:
-        pass
+    except Exception:
+        os.close(fd)
+        raise
     return fd
 
 
@@ -565,10 +663,34 @@ def _json_or_text(raw: str) -> dict:
         return {"text": stripped}
 
 
+_SKILL_ENV_ALLOWLIST = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ",
+    "TMPDIR", "TEMP", "TMP", "VIRTUAL_ENV", "XDG_RUNTIME_DIR",
+    "PYTHONIOENCODING", "PYTHONUTF8", "PYTHONUNBUFFERED", "PYTHONHASHSEED",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE",
+))
+_SECRET_ENV_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?key|access[_-]?key|"
+    r"credential|authorization|bearer|cookie|private[_-]?key|session)"
+)
+
+
+def _safe_skill_base_env() -> dict:
+    env = {}
+    for key, value in os.environ.items():
+        if key in _SKILL_ENV_ALLOWLIST or key.startswith("LC_"):
+            if _SECRET_ENV_RE.search(key):
+                continue
+            env[key] = value
+    return env
+
+
 def _skill_env(params: dict) -> dict:
-    env = os.environ.copy()
+    env = _safe_skill_base_env()
     for key, value in params.items():
         env_key = "SKILL_" + re.sub(r"[^A-Za-z0-9]+", "_", str(key)).upper().strip("_")
+        if _SECRET_ENV_RE.search(env_key):
+            continue
         if isinstance(value, (dict, list)):
             env[env_key] = json.dumps(value, ensure_ascii=False)
         elif value is None:
@@ -576,6 +698,42 @@ def _skill_env(params: dict) -> dict:
         else:
             env[env_key] = str(value)
     return env
+
+
+class _SkillCancelled(Exception):
+    pass
+
+
+class _SkillProcessTracker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: list[subprocess.Popen] = []
+        self._cancelled = False
+
+    def register(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self._procs.append(proc)
+                return
+        _kill_skill_process_tree(proc)
+        raise _SkillCancelled("skill execution cancelled")
+
+    def unregister(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            try:
+                self._procs.remove(proc)
+            except ValueError:
+                pass
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            procs = list(self._procs)
+        for proc in procs:
+            _kill_skill_process_tree(proc)
+
+
+_SKILL_TLS = threading.local()
 
 
 def _decode_skill_output(output: str) -> object:
@@ -659,7 +817,59 @@ def _read_bounded_stream(stream, chunks: list[bytes], truncated: list[bool], lim
         pass
 
 
-def _kill_skill_process_group(proc: subprocess.Popen) -> None:
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Find descendants even when a child called setsid()."""
+    children: dict[int, list[int]] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                text = _read_regular_text(entry / "stat", 4096)
+                close = text.rfind(")")
+                fields = text[close + 2:].split() if close >= 0 else []
+                ppid = int(fields[1])
+                child = int(entry.name)
+            except Exception:
+                continue
+            children.setdefault(ppid, []).append(child)
+    else:
+        try:
+            output = subprocess.run(
+                ["ps", "-A", "-o", "pid=", "-o", "ppid="],
+                capture_output=True, text=True, timeout=1,
+            ).stdout
+        except Exception:
+            output = ""
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) != 2:
+                continue
+            try:
+                child, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            children.setdefault(ppid, []).append(child)
+    descendants: list[int] = []
+    seen = {root_pid}
+    pending = list(children.get(root_pid, ()))
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append(pid)
+        pending.extend(children.get(pid, ()))
+    return descendants
+
+
+def _kill_skill_process_tree(proc: subprocess.Popen) -> None:
+    descendants = _descendant_pids(proc.pid)
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except Exception:
@@ -667,6 +877,15 @@ def _kill_skill_process_group(proc: subprocess.Popen) -> None:
             proc.kill()
         except Exception:
             pass
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _kill_skill_process_group(proc: subprocess.Popen) -> None:
+    _kill_skill_process_tree(proc)
 
 
 def _execute_skill_process(
@@ -686,6 +905,19 @@ def _execute_skill_process(
         start_new_session=True,
         close_fds=True,
     )
+    tracker = getattr(_SKILL_TLS, "tracker", None)
+    if tracker is not None:
+        try:
+            tracker.register(proc)
+        except Exception:
+            _kill_skill_process_tree(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            raise
     limit = SKILL_OUTPUT_MAX_BYTES
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
@@ -734,6 +966,8 @@ def _execute_skill_process(
             except Exception:
                 pass
     finally:
+        if tracker is not None:
+            tracker.unregister(proc)
         if writer_thread is not None:
             writer_thread.join(timeout=2)
         stdout_reader.join(timeout=2)
@@ -793,7 +1027,7 @@ def _run_skill(skill_name: str, params: dict | None = None) -> dict:
             "path": str(skill_dir),
         }
 
-    env = os.environ.copy()
+    env = _safe_skill_base_env()
     stdin_text = None
     if input_format == "env":
         env = _skill_env(params)
@@ -823,20 +1057,30 @@ def _run_skill(skill_name: str, params: dict | None = None) -> dict:
             "error": "skill timeout",
             "skill": skill_name,
             "timeout": timeout,
+            "timed_out": True,
+            "returncode": returncode,
             "stdout": stdout_text,
             "stderr": stderr_text,
         }
 
-    result = {
+    envelope = {
         "status": "success" if returncode == 0 else "error",
         "skill": skill_name,
         "path": str(skill_dir),
         "returncode": returncode,
         "stdout": _decode_skill_output(stdout_text),
         "stderr": stderr_text,
+        "timed_out": False,
     }
-    if isinstance(result["stdout"], dict):
-        result.update(result["stdout"])
+    result = dict(envelope)
+    if isinstance(envelope["stdout"], dict):
+        reserved = {
+            "status", "skill", "path", "returncode", "stdout", "stderr",
+            "timed_out", "timeout",
+        }
+        for key, value in envelope["stdout"].items():
+            if key not in reserved:
+                result[key] = value
     return result
 
 
@@ -885,8 +1129,28 @@ def execute_local_tool(name: str, args: str) -> dict:
     return _run_skill(tool_name, params)
 
 
+async def _run_with_skill_tracker(func, *args):
+    """Run a synchronous helper that may call skills, cancelling its process tree."""
+    loop = asyncio.get_running_loop()
+    tracker = _SkillProcessTracker()
+
+    def _worker():
+        previous = getattr(_SKILL_TLS, "tracker", None)
+        _SKILL_TLS.tracker = tracker
+        try:
+            return func(*args)
+        finally:
+            _SKILL_TLS.tracker = previous
+
+    try:
+        return await loop.run_in_executor(None, _worker)
+    except asyncio.CancelledError:
+        tracker.cancel()
+        raise
+
+
 async def execute_local_tool_async(name: str, args: str) -> dict:
-    return await asyncio.to_thread(execute_local_tool, name, args)
+    return await _run_with_skill_tracker(execute_local_tool, name, args)
 
 
 def _load_contract_context() -> str:
@@ -1317,35 +1581,64 @@ def _extract_observed_at(content: str, now: dt.datetime | None = None) -> str | 
     current = now or dt.datetime.now().astimezone()
     if current.tzinfo is None:
         current = current.astimezone()
+    flat = " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+
+    def _has_phrase(phrase: str) -> bool:
+        return re.search(rf"(?:^| ){re.escape(phrase)}(?:$| )", flat) is not None
+
+    def _resolve_date(day: int, month: int, year: int | None) -> dt.date | None:
+        if year is not None:
+            try:
+                return dt.date(year, month, day)
+            except ValueError:
+                return None
+        for candidate_year in (current.year, current.year - 1):
+            try:
+                candidate = dt.date(candidate_year, month, day)
+            except ValueError:
+                continue
+            if candidate > current.date():
+                continue
+            return candidate
+        return None
 
     observed_date = None
     match = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text)
     if match:
-        try:
-            observed_date = dt.date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        except ValueError:
-            observed_date = None
+        observed_date = _resolve_date(
+            int(match.group(3)), int(match.group(2)), int(match.group(1)),
+        )
     if observed_date is None:
-        match = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)\b", text)
+        match = re.search(
+            r"\b(\d{1,2})\s+(?:de\s+)?([a-z]+)(?:\s+(?:de\s+|del\s+)?(20\d{2}))?\b",
+            text,
+        )
         if match and match.group(2) in _MONTH_NUMBERS:
-            try:
-                observed_date = dt.date(current.year, _MONTH_NUMBERS[match.group(2)], int(match.group(1)))
-            except ValueError:
-                observed_date = None
-        if observed_date is None:
-            match = re.search(r"\b([a-z]+)\s+(\d{1,2})\b", text)
-            if match and match.group(1) in _MONTH_NUMBERS:
-                try:
-                    observed_date = dt.date(current.year, _MONTH_NUMBERS[match.group(1)], int(match.group(2)))
-                except ValueError:
-                    observed_date = None
+            explicit_year = int(match.group(3)) if match.group(3) else None
+            observed_date = _resolve_date(
+                int(match.group(1)), _MONTH_NUMBERS[match.group(2)], explicit_year,
+            )
+    if observed_date is None:
+        match = re.search(
+            r"\b([a-z]+)\s+(\d{1,2})(?:,?\s+(20\d{2}))?\b",
+            text,
+        )
+        if match and match.group(1) in _MONTH_NUMBERS:
+            explicit_year = int(match.group(3)) if match.group(3) else None
+            observed_date = _resolve_date(
+                int(match.group(2)), _MONTH_NUMBERS[match.group(1)], explicit_year,
+            )
 
     relative_day = None
-    if any(term in text for term in ("abans d ahir", "abans-dahir", "anteayer", "day before yesterday")):
+    if any(_has_phrase(term) for term in (
+        "abans d ahir", "anteayer", "day before yesterday",
+    )):
         relative_day = -2
-    elif any(term in text for term in ("ahir", "ayer", "yesterday", "anit", "anoche", "last night")):
+    elif any(_has_phrase(term) for term in (
+        "ahir", "ayer", "yesterday", "anit", "anoche", "last night",
+    )):
         relative_day = -1
-    elif any(term in text for term in (
+    elif any(_has_phrase(term) for term in (
         "avui", "hoy", "today", "aquest mati", "aquesta tarda", "aquest vespre",
         "esta manana", "esta tarde", "esta noche", "this morning", "this afternoon",
         "this evening", "tonight",
@@ -1378,15 +1671,16 @@ def _extract_observed_at(content: str, now: dt.datetime | None = None) -> str | 
                 elif match.group(2) == "am" and hour == 12:
                     hour = 0
     if hour is None:
-        if any(term in text for term in ("mati", "morning", "manana")):
+        # Match day-period words only as whole words ("unitat" is not "nit").
+        if re.search(r"\b(?:mati|morning|manana)\b", flat):
             hour, minute = 7, 0
-        elif any(term in text for term in ("tarda", "afternoon")):
+        elif re.search(r"\b(?:tarda|afternoon)\b", flat):
             hour, minute = 15, 0
-        elif any(term in text for term in ("vespre", "evening")):
+        elif re.search(r"\b(?:vespre|evening)\b", flat):
             hour, minute = 18, 0
-        elif any(term in text for term in ("nit", "night", "anoche", "anit")):
+        elif re.search(r"\b(?:nit|night|anoche|anit)\b", flat):
             hour, minute = 21, 0
-        elif any(term in text for term in ("migdia", "mediodia", "noon")):
+        elif re.search(r"\b(?:migdia|mediodia|noon)\b", flat):
             hour, minute = 12, 0
     if hour is None:
         if observed_date == current.date():
@@ -1401,6 +1695,8 @@ def _extract_observed_at(content: str, now: dt.datetime | None = None) -> str | 
             hour=hour, minute=minute, second=0, microsecond=0,
         )
     except ValueError:
+        return None
+    if observed > current:
         return None
     return observed.isoformat()
 
@@ -1508,54 +1804,90 @@ def _looks_like_answer_text(content: str) -> bool:
 def _leaf_wetness_answer(content: str) -> bool | None:
     """Interpret a direct answer to the board's wet-leaf question.
 
-    Negation anywhere in the reply (including trailing forms such as
-    "mullat? no") is not-wet. Mixed wet and dry claims or negated dry claims
+    Contractions and trailing negations are understood; unrelated negations
+    ("wet, no doubt") are ignored; mixed wet/dry claims and negated dryness
     fail closed to ``None`` so no false-positive wet evidence is returned.
     """
-    lower = _normalize_intent_text(content)
-    flattened = " ".join(re.sub(r"[^a-z0-9]+", " ", lower).split())
-    if not flattened:
-        return None
+    lower = _normalize_intent_text(content).replace("’", "'").replace("‘", "'")
+    lower = re.sub(r"\b(\w+)n['’]?t\b", r"\1 not", lower)
+    lower = re.sub(r"\bcannot\b", "can not", lower)
+    # Idiomatic affirmative phrases must not look like a negated leaf answer.
+    lower = re.sub(
+        r"\b(?:no doubt|without doubt|no question|no problem|no worries|"
+        r"sin duda|sense dubte|sens dubte|no hi ha dubte)\b",
+        " ",
+        lower,
+    )
     dry_tokens = {
         "dry", "sec", "secs", "seca", "seques", "seco", "secos", "secas",
     }
     wet_tokens = {
         "wet", "mullat", "mullats", "mullada", "mullades",
-        "mojado", "mojados", "mojada", "mojadas", "humides", "humedas",
+        "mojado", "mojados", "mojada", "mojadas",
+        # Full Catalan/Spanish wet forms, accent-stripped. Exact forms keep
+        # "humitat"/"humedad" (humidity) from reading as wet leaves.
+        "humit", "humits", "humida", "humides",
+        "humedo", "humeda", "humedos", "humedas",
     }
-    negation_pattern = (
-        r"\b(?:no|not|nope|ni|never|nunca|mai|sense|sin|without|tampoc|tampoco)\b"
-    )
+    negation_words = {
+        "no", "not", "nope", "ni", "never", "nunca", "mai", "sense", "sin",
+        "without", "tampoc", "tampoco", "none", "neither",
+    }
+    # Keep punctuation boundaries: an unrelated phrase after a comma ("wet,
+    # sense pluja"; "sin lluvia, mojadas") must not negate the wet claim.
+    clauses = []
+    for part in re.split(r"[.,;:!?]+", lower):
+        clause = " ".join(re.sub(r"[^a-z0-9]+", " ", part).split())
+        if clause:
+            clauses.append(clause)
+    flattened = " ".join(clauses)
+    if not flattened:
+        return None
 
-    def found(tokens: set[str]) -> list[str]:
+    def clause_indexes(check) -> list[list[int]]:
         return [
-            token for token in sorted(tokens, key=len, reverse=True)
-            if re.search(rf"\b{re.escape(token)}\b", flattened)
+            [index for index, word in enumerate(clause.split()) if check(word)]
+            for clause in clauses
         ]
 
-    def negated_before(tokens: list[str]) -> bool:
-        if not tokens:
-            return False
-        alternation = "|".join(re.escape(token) for token in tokens)
-        pattern = rf"{negation_pattern}.{{0,48}}\b(?:{alternation})\b"
-        return re.search(pattern, flattened) is not None
-
-    wet_found = found(wet_tokens)
-    dry_found = found(dry_tokens)
-    if wet_found and dry_found:
+    wet_by_clause = clause_indexes(lambda word: word in wet_tokens)
+    dry_by_clause = clause_indexes(lambda word: word in dry_tokens)
+    has_wet = any(wet_by_clause)
+    has_dry = any(dry_by_clause)
+    if has_wet and has_dry:
         return None
-    if wet_found:
-        if re.search(negation_pattern, flattened):
+    edge_clauses = {clauses[0], clauses[-1]}
+    reply_negated = any(
+        all(word in negation_words for word in clause.split())
+        for clause in edge_clauses
+    )
+
+    def negated_claim(by_clause: list[list[int]]) -> bool:
+        for clause, indexes in zip(clauses, by_clause):
+            if not indexes:
+                continue
+            words = clause.split()
+            for index in indexes:
+                for before in range(max(0, index - 6), index):
+                    if words[before] in negation_words:
+                        return True
+            first = indexes[0]
+            if words and words[-1] in negation_words and first < len(words) - 1:
+                return True
+        return False
+
+    if has_wet:
+        if reply_negated or negated_claim(wet_by_clause):
             return False
         return True
-    if dry_found:
-        # Negated dryness ("no estan seques") is ambiguous, not proof of wet.
-        if negated_before(dry_found):
+    if has_dry:
+        # Negated dryness ("no estan seques", "sec? no") is ambiguous, not wet.
+        if reply_negated or negated_claim(dry_by_clause):
             return None
         return False
     if flattened in {"si", "yes", "correcte", "correcto", "correct"}:
         return True
-    if flattened in {"no", "nope"}:
+    if flattened in {"no", "nope", "not", "never", "nunca", "mai"}:
         return False
     return None
 
@@ -1618,10 +1950,31 @@ def _proactive_status_intent_text(content: str) -> bool:
     ))
 
 
+def _wetness_record_stored(payload: dict | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("status") or "").lower() != "success":
+        return False
+    if "written" in payload and not payload.get("written"):
+        return False
+    evidence = payload.get("field_evidence")
+    if isinstance(evidence, dict):
+        if "written_to_model_database" in evidence:
+            return bool(evidence.get("written_to_model_database"))
+        if "written" in evidence:
+            return bool(evidence.get("written"))
+        return False
+    if evidence is not None:
+        return False
+    return bool(payload.get("written"))
+
+
 def _proactive_preflight(question: str) -> dict | None:
     decision = _proposal_decision_params(question)
     calls = []
     results = []
+    wetness_attempted = False
+    wetness_stored = None
 
     def call(params):
         tool_call = ToolCall(
@@ -1634,6 +1987,7 @@ def _proactive_preflight(question: str) -> dict | None:
         return _skill_payload(result)
 
     def record_wetness_if_answered(context):
+        nonlocal wetness_attempted, wetness_stored
         investigation = context.get("investigation") or {}
         if investigation.get("topic") != "leaf_wetness_proxy":
             return False
@@ -1654,8 +2008,24 @@ def _proactive_preflight(question: str) -> dict | None:
         observed_at = _extract_observed_at(question)
         if observed_at:
             decision_params["observed_at"] = observed_at
-        call(decision_params)
-        return True
+        wetness_attempted = True
+        result = call(decision_params)
+        raw_result = results[-1] if results else None
+        raw_ok = (
+            isinstance(raw_result, dict)
+            and str(raw_result.get("status") or "").lower() == "success"
+            and not raw_result.get("timed_out")
+            and raw_result.get("returncode") in (None, 0)
+        )
+        wetness_stored = raw_ok and _wetness_record_stored(result)
+        if not wetness_stored:
+            logger.warning("wetness observation was not stored: %s", str(result)[:400])
+            results.append({
+                "status": "error",
+                "error": "wetness observation not stored",
+                "wetness_stored": False,
+            })
+        return wetness_stored
 
     base = {"repo_path": str(GOIDANICH_REPO_PATH), "notify": False}
     if decision:
@@ -1693,7 +2063,10 @@ def _proactive_preflight(question: str) -> dict | None:
         )
     else:
         return None
-    return {"route": route, "tool_calls": calls, "results": results}
+    preflight = {"route": route, "tool_calls": calls, "results": results}
+    if wetness_attempted:
+        preflight["wetness_stored"] = bool(wetness_stored)
+    return preflight
 
 
 def _has_current_vineyard_skill_call(response: PicoResponse) -> bool:
@@ -2011,17 +2384,20 @@ class PicoclawAgent:
         session_id = self._session_id
         response   = PicoResponse()
 
-        proactive = await asyncio.to_thread(_proactive_preflight, question)
+        proactive = await _run_with_skill_tracker(_proactive_preflight, question)
         outbound = _build_orchestrated_question(question)
         if proactive:
             response.tool_calls.extend(proactive["tool_calls"])
             if on_tool_call:
                 for tool_call in proactive["tool_calls"]:
                     await on_tool_call(tool_call)
-            evidence = json.dumps({
+            evidence_payload = {
                 "route": proactive["route"],
                 "results": proactive["results"],
-            }, ensure_ascii=False, indent=2)
+            }
+            if "wetness_stored" in proactive:
+                evidence_payload["wetness_stored"] = proactive["wetness_stored"]
+            evidence = json.dumps(evidence_payload, ensure_ascii=False, indent=2)
             outbound += (
                 "\n\n## Mandatory Current Proactive Evidence\n"
                 "The local proactive-field-agent was already called in this turn. "
@@ -2134,14 +2510,18 @@ class PicoclawAgent:
         on_tool_call=None,  # async callable(ToolCall)
     ) -> PicoResponse:
         async with self._lock:
-            clarification_response = await asyncio.to_thread(_direct_rot_clarification_response, question)
+            clarification_response = await _run_with_skill_tracker(
+                _direct_rot_clarification_response, question,
+            )
             if clarification_response:
                 if on_tool_call:
                     for tool_call in clarification_response.tool_calls:
                         await on_tool_call(tool_call)
                 return clarification_response
 
-            direct_response = await asyncio.to_thread(_direct_vineyard_plot_response, question)
+            direct_response = await _run_with_skill_tracker(
+                _direct_vineyard_plot_response, question,
+            )
             if direct_response:
                 if on_tool_call:
                     for tool_call in direct_response.tool_calls:
@@ -2170,9 +2550,30 @@ class PicoclawAgent:
 
 
 def _load_gateway_pid_info() -> dict:
+    """Read the gateway PID file only when its ownership and mode are safe."""
+    path = Path(PID_FILE_PATH)
     try:
-        data = json.loads(_read_regular_text(PID_FILE_PATH, 65536))
-        return data if isinstance(data, dict) else {}
+        path = _normalize_private_path(path)
+        parent = path.parent
+        parent_info = os.lstat(parent)
+        _validate_private_dir_info(parent, parent_info)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return {}
+            if not _owner_allowed(info):
+                return {}
+            if info.st_mode & 0o022:
+                return {}
+            if info.st_size > 65536:
+                return {}
+            data = os.read(fd, 65536)
+        finally:
+            os.close(fd)
+        parsed = json.loads(data.decode("utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
 
@@ -2192,21 +2593,41 @@ def _pid_alive(pid: int) -> bool:
 def _pid_process_looks_like_gateway(pid: int) -> bool:
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return True
+        return False
     try:
         cmdline = _read_regular_text(proc_root / str(pid) / "cmdline", 8192)
     except Exception:
-        cmdline = ""
+        return False
     if "picoclaw" in cmdline.replace("\x00", " ").lower():
         return True
     try:
         comm = _read_regular_text(proc_root / str(pid) / "comm", 1024).strip().lower()
     except Exception:
-        comm = ""
+        return False
     return "picoclaw" in comm
 
 
-def _fetch_health_pid(host: str, port: int, timeout: float = 1.5) -> int | None:
+def _pid_start_time_ticks(pid: int) -> int | None:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    try:
+        text = _read_regular_text(proc_root / str(pid) / "stat", 4096)
+    except Exception:
+        return None
+    close = text.rfind(")")
+    if close < 0:
+        return None
+    fields = text[close + 2:].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[19])
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_health_info(host: str, port: int, timeout: float = 1.5) -> dict | None:
     url = f"http://{host}:{port}/health"
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2229,18 +2650,141 @@ def _fetch_health_pid(host: str, port: int, timeout: float = 1.5) -> int | None:
         parsed = int(pid)
     except (TypeError, ValueError):
         return None
-    return parsed if parsed > 0 else None
-
-
-def _pid_owns_listening_socket(pid: int, port: int) -> bool | None:
-    proc_root = Path("/proc")
-    net_paths = [proc_root / "net" / "tcp", proc_root / "net" / "tcp6"]
-    if not any(path.exists() for path in net_paths):
+    if parsed <= 0:
         return None
+    info = dict(data)
+    info["pid"] = parsed
+    return info
+
+
+def _fetch_health_pid(host: str, port: int, timeout: float = 1.5) -> int | None:
+    info = _fetch_health_info(host, port, timeout)
+    return info.get("pid") if info else None
+
+
+def _start_ticks_from_metadata(metadata: dict | None) -> tuple[bool, int | None]:
+    if not isinstance(metadata, dict):
+        return False, None
+    for key in (
+        "start_time_ticks", "start_ticks", "start_time", "starttime",
+        "process_start_time",
+    ):
+        if key in metadata and metadata.get(key) not in (None, ""):
+            value = metadata.get(key)
+            if isinstance(value, bool):
+                return True, None
+            try:
+                return True, int(value)
+            except (TypeError, ValueError):
+                return True, None
+    return False, None
+
+
+def _started_at_from_metadata(metadata: dict | None) -> tuple[bool, str | None]:
+    if not isinstance(metadata, dict):
+        return False, None
+    for key in ("started_at", "process_started_at", "start_time_iso"):
+        if key in metadata and metadata.get(key) not in (None, ""):
+            value = metadata.get(key)
+            if isinstance(value, bool):
+                return True, None
+            text = str(value).strip()
+            return (True, text) if text else (True, None)
+    return False, None
+
+
+def _nonce_from_metadata(metadata: dict | None) -> tuple[bool, str | None]:
+    if not isinstance(metadata, dict):
+        return False, None
+    for key in ("nonce", "identity_nonce", "handshake_nonce"):
+        if key in metadata and metadata.get(key) not in (None, ""):
+            value = metadata.get(key)
+            if isinstance(value, bool):
+                return True, None
+            text = str(value).strip()
+            return (True, text) if text else (True, None)
+    return False, None
+
+
+def _proc_ipv4_hex(address: str) -> str | None:
+    try:
+        return f"{int.from_bytes(socket.inet_aton(address), 'little'):08X}"
+    except OSError:
+        return None
+
+
+def _proc_ipv6_hex(address: str) -> str | None:
+    try:
+        packed = ipaddress.IPv6Address(address).packed
+    except ValueError:
+        return None
+    return "".join(packed[index:index + 4][::-1].hex().upper() for index in range(0, 16, 4))
+
+
+def _pid_owns_listening_socket(
+    pid: int,
+    port: int,
+    host: str = GATEWAY_HOST,
+) -> bool | None:
+    """Require /proc listener evidence for the exact host/family/port."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    try:
+        resolved_hosts = {host}
+        if host == "localhost":
+            resolved_hosts.add("127.0.0.1")
+            resolved_hosts.add("::1")
+        else:
+            ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            resolved_hosts = {
+                info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            }
+        except OSError:
+            return False
+
+    allowed_v4: set[str] = {"00000000"}
+    allowed_v6: set[str] = {"0" * 32}
+    has_v4 = False
+    has_v6 = False
+    for item in resolved_hosts:
+        try:
+            address = ipaddress.ip_address(item)
+        except ValueError:
+            continue
+        if address.version == 4:
+            has_v4 = True
+            encoded = _proc_ipv4_hex(str(address))
+            if encoded:
+                allowed_v4.add(encoded)
+        else:
+            has_v6 = True
+            encoded = _proc_ipv6_hex(str(address))
+            if encoded:
+                allowed_v6.add(encoded)
+    if not has_v4 and not has_v6:
+        return False
+
+    tables = []
+    if has_v4 or not has_v6:
+        tables.append((proc_root / "net" / "tcp", allowed_v4, True))
+        # A dual-stack IPv6 wildcard listener also serves IPv4 clients.
+        tables.append((proc_root / "net" / "tcp6", {"0" * 32}, False))
+    if has_v6:
+        tables.append((proc_root / "net" / "tcp6", allowed_v6, False))
+        if has_v4:
+            tables.append((proc_root / "net" / "tcp", allowed_v4, True))
+
     port_hex = f"{int(port):04X}"
     inodes = set()
     readable = False
-    for path in net_paths:
+    seen_paths = set()
+    for path, allowed_addresses, _is_v4 in tables:
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
         try:
             lines = _read_regular_text(path, 1024 * 1024).splitlines()
         except Exception:
@@ -2253,12 +2797,15 @@ def _pid_owns_listening_socket(pid: int, port: int) -> bool | None:
             local, state, inode = fields[1], fields[3], fields[9]
             if state != "0A" or ":" not in local:
                 continue
-            if local.rsplit(":", 1)[1].upper() != port_hex:
+            address_hex, socket_port = local.upper().rsplit(":", 1)
+            if socket_port != port_hex:
+                continue
+            if address_hex not in allowed_addresses:
                 continue
             if inode and inode != "0":
                 inodes.add(inode)
     if not readable:
-        return None
+        return False
     if not inodes:
         return False
     try:
@@ -2301,10 +2848,42 @@ def gateway_identity_verified(
         return False
     if not _pid_process_looks_like_gateway(pid):
         return False
-    if _fetch_health_pid(host, port, timeout) != pid:
+    health = _fetch_health_info(host, port, timeout)
+    if not health or health.get("pid") != pid:
         return False
-    owner = _pid_owns_listening_socket(pid, port)
-    if owner is False:
+
+    info_ticks_present, info_ticks = _start_ticks_from_metadata(info)
+    health_ticks_present, health_ticks = _start_ticks_from_metadata(health)
+    if info_ticks_present and info_ticks is None:
+        return False
+    if health_ticks_present and health_ticks is None:
+        return False
+    if info_ticks_present or health_ticks_present:
+        actual_ticks = _pid_start_time_ticks(pid)
+        if actual_ticks is None:
+            return False
+        if info_ticks_present and info_ticks != actual_ticks:
+            return False
+        if health_ticks_present and health_ticks != actual_ticks:
+            return False
+
+    info_started_present, info_started = _started_at_from_metadata(info)
+    health_started_present, health_started = _started_at_from_metadata(health)
+    if info_started_present or health_started_present:
+        if not (info_started_present and health_started_present):
+            return False
+        if info_started is None or health_started is None or info_started != health_started:
+            return False
+
+    info_nonce_present, info_nonce = _nonce_from_metadata(info)
+    health_nonce_present, health_nonce = _nonce_from_metadata(health)
+    if info_nonce_present or health_nonce_present:
+        if not (info_nonce_present and health_nonce_present):
+            return False
+        if info_nonce is None or health_nonce is None or info_nonce != health_nonce:
+            return False
+
+    if _pid_owns_listening_socket(pid, int(port), host) is not True:
         return False
     return True
 

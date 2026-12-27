@@ -15,14 +15,23 @@ PY
     exit 1
 }
 
-case "$THRESHOLD" in
-    ''|*[!0-9.]*|*.*.*|.)
-        fail "threshold must be numeric"
-        ;;
-esac
+THRESHOLD_NUM=$(python3 - "$THRESHOLD" <<'PY'
+import math
+import re
+import sys
+
+raw = sys.argv[1]
+if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
+    sys.exit(1)
+value = float(raw)
+if not math.isfinite(value):
+    sys.exit(1)
+print(format(value, ".17g"))
+PY
+) || fail "threshold must be a finite ASCII number"
 
 if [ -x "$SKILLS_DIR/run_tdl_detection/run.sh" ]; then
-    PAYLOAD=$(python3 - "$MODEL" "$IMAGE" "$THRESHOLD" <<'PY'
+    PAYLOAD=$(python3 - "$MODEL" "$IMAGE" "$THRESHOLD_NUM" <<'PY'
 import json
 import sys
 print(json.dumps({
@@ -35,7 +44,7 @@ PY
 ) || fail "could not build TDL payload"
     printf '%s' "$PAYLOAD" | "$SKILLS_DIR/run_tdl_detection/run.sh"
 elif [ -x "$SKILLS_DIR/run_yolo/run.sh" ]; then
-    PAYLOAD=$(python3 - "$MODEL" "$IMAGE" "$THRESHOLD" <<'PY'
+    PAYLOAD=$(python3 - "$MODEL" "$IMAGE" "$THRESHOLD_NUM" <<'PY'
 import json
 import sys
 print(json.dumps({

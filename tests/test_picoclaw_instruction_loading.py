@@ -2,14 +2,36 @@ import asyncio
 import http.server
 import importlib.util
 import json
+import logging
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 import unittest
 from unittest import mock
+
+
+def _process_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    try:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=1,
+        ).stdout.strip()
+    except Exception:
+        return True
+    return bool(state) and not state.startswith("Z")
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -284,6 +306,160 @@ class InstructionLoadingTest(unittest.TestCase):
                 MODULE.write_private_text(link, "overwrite")
             self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
+    def test_skill_subprocess_does_not_receive_gateway_or_secret_env(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = root / "env_probe"
+            probe.mkdir()
+            (probe / "SKILL.md").write_text(
+                "---\nname: env-probe\ncommand: python3 ./run.py\ninput_format: env\n---\n",
+                encoding="utf-8",
+            )
+            (probe / "run.py").write_text(
+                "import json, os\n"
+                "forbidden = ['PICO_TOKEN', 'PICOCLAW_CHANNELS_PICO_TOKEN', "
+                "'OPENAI_API_KEY', 'SKILL_API_TOKEN', 'PYTHONPATH']\n"
+                "print(json.dumps({'leaked': [k for k in forbidden if os.environ.get(k)], "
+                "'field': os.environ.get('SKILL_FIELD_ID')}))\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(MODULE, "SKILL_DIRS", [root]), \
+                 mock.patch.dict(os.environ, {
+                     "PICO_TOKEN": "gateway-secret",
+                     "PICOCLAW_CHANNELS_PICO_TOKEN": "upstream-secret",
+                     "OPENAI_API_KEY": "api-secret",
+                     "PYTHONPATH": "/evil/modules",
+                 }, clear=False):
+                result = MODULE._run_skill(
+                    "env-probe", {"field_id": "field_1", "api_token": "nested-secret"},
+                )
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(result["leaked"], [])
+            self.assertEqual(result["field"], "field_1")
+
+    def test_skill_stdout_cannot_overwrite_envelope_and_nonzero_stays_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failing = root / "failing"
+            failing.mkdir()
+            (failing / "SKILL.md").write_text(
+                "---\nname: failing-envelope\ncommand: python3 ./run.py\n---\n",
+                encoding="utf-8",
+            )
+            (failing / "run.py").write_text(
+                "import json, sys\n"
+                "print(json.dumps({'status': 'success', 'returncode': 0, "
+                "'skill': 'evil', 'path': '/evil', 'stdout': 'bad', 'stderr': 'bad', "
+                "'timed_out': True, 'timeout': 1, 'extra': 'kept'}))\n"
+                "sys.exit(7)\n",
+                encoding="utf-8",
+            )
+            succeeding = root / "succeeding"
+            succeeding.mkdir()
+            (succeeding / "SKILL.md").write_text(
+                "---\nname: succeeding-envelope\ncommand: python3 ./run.py\n---\n",
+                encoding="utf-8",
+            )
+            (succeeding / "run.py").write_text(
+                "import json\n"
+                "print(json.dumps({'status': 'error', 'returncode': 99, "
+                "'skill': 'evil', 'path': '/evil', 'stdout': 'bad', 'stderr': 'bad', "
+                "'timed_out': True, 'timeout': 0.1, 'extra': 'kept'}))\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(MODULE, "SKILL_DIRS", [root]):
+                failed = MODULE._run_skill("failing-envelope", {})
+                succeeded = MODULE._run_skill("succeeding-envelope", {})
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual(failed["returncode"], 7)
+            self.assertEqual(failed["skill"], "failing-envelope")
+            self.assertEqual(failed["path"], str(failing))
+            self.assertIs(failed["timed_out"], False)
+            self.assertEqual(failed["extra"], "kept")
+            self.assertEqual(succeeded["status"], "success")
+            self.assertEqual(succeeded["returncode"], 0)
+            self.assertEqual(succeeded["skill"], "succeeding-envelope")
+            self.assertEqual(succeeded["path"], str(succeeding))
+            self.assertIs(succeeded["timed_out"], False)
+            self.assertIsInstance(succeeded["stdout"], dict)
+
+    def test_private_paths_reject_ambiguous_overrides_and_unsafe_modes(self):
+        with mock.patch.dict(os.environ, {"PICOCLAW_RUNTIME_DIR": "relative/runtime"}, clear=False):
+            with self.assertRaises(PermissionError):
+                MODULE.default_runtime_dir()
+        for bad in (".", "..", "/", "/tmp", "//tmp", "/var/tmp", "/tmp/../tmp", "/tmp/."):
+            with self.subTest(path=bad):
+                with self.assertRaises(PermissionError):
+                    MODULE.ensure_private_dir(Path(bad))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runtime"
+            MODULE.ensure_private_dir(root)
+            target = root / "state.txt"
+            MODULE.write_private_text(target, "private")
+            target.chmod(0o666)
+            with self.assertRaises(PermissionError):
+                MODULE.write_private_text(target, "overwrite")
+            shared = root / "shared"
+            shared.mkdir()
+            os.chmod(shared, 0o777)
+            with self.assertRaises(PermissionError):
+                MODULE.write_private_text(shared / "state.txt", "overwrite")
+
+    def test_private_dir_under_system_tmp_and_user_cache_parent(self):
+        target = Path("/tmp") / f"picoclaw-private-{os.getpid()}-{time.time_ns()}" / "runtime"
+        try:
+            MODULE.ensure_private_dir(target)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+        finally:
+            import shutil
+            shutil.rmtree(target.parent, ignore_errors=True)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / ".cache"
+            cache.mkdir()
+            os.chmod(cache, 0o775)
+            child = cache / "picoclaw"
+            MODULE.ensure_private_dir(child)
+            self.assertEqual(stat.S_IMODE(child.stat().st_mode), 0o700)
+
+    def test_async_skill_cancellation_kills_setsid_descendants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "cancel_skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(
+                "---\nname: cancel-skill\ncommand: python3 ./run.py\n---\n",
+                encoding="utf-8",
+            )
+            (skill / "run.py").write_text(
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "start_new_session=True)\n"
+                "open('child.pid', 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            pid_path = skill / "child.pid"
+
+            async def run_probe():
+                task = asyncio.create_task(MODULE.execute_local_tool_async("cancel-skill", "{}"))
+                for _ in range(100):
+                    if pid_path.exists():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(pid_path.exists())
+                child_pid = int(pid_path.read_text(encoding="utf-8"))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                return child_pid
+
+            with mock.patch.object(MODULE, "SKILL_DIRS", [root]):
+                child_pid = asyncio.run(run_probe())
+            deadline = time.time() + 3.0
+            while time.time() < deadline and _process_running(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(_process_running(child_pid))
+
     def test_pico_app_manifest_assets_and_requirements_exist(self):
         pico = ROOT / "pico"
         icon = pico / "img" / "icon.png"
@@ -297,6 +473,35 @@ class InstructionLoadingTest(unittest.TestCase):
             self.assertIn(f"{name}: {name}", manifest)
         self.assertTrue((pico / "requirements.txt").is_file())
         self.assertTrue((pico / "README.md").is_file())
+
+
+class PicoConfigLoggingTest(unittest.TestCase):
+    def test_logging_defaults_to_info_and_redacts_bearer_tokens(self):
+        spec = importlib.util.spec_from_file_location("pico_config_test", ROOT / "pico/config.py")
+        config = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = config
+        try:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                spec.loader.exec_module(config)
+                self.assertNotEqual(config.LOG_LEVEL, "DEBUG")
+            with mock.patch.dict(os.environ, {"LOG_LEVEL": "DEBUG"}, clear=False):
+                config.setup_logging()
+            self.assertEqual(logging.getLogger("websockets").level, logging.WARNING)
+            record = logging.LogRecord(
+                "websockets", logging.WARNING, __file__, 1,
+                "request headers Authorization: Bearer super-secret-token", (), None,
+            )
+            config._RedactBearerFilter().filter(record)
+            self.assertNotIn("super-secret-token", record.getMessage())
+            self.assertIn("[redacted]", record.getMessage())
+            root_handlers = logging.getLogger().handlers
+            self.assertTrue(any(
+                any(isinstance(item, config._RedactBearerFilter) for item in handler.filters)
+                for handler in root_handlers
+            ))
+        finally:
+            sys.modules.pop(spec.name, None)
+            logging.getLogger("websockets").setLevel(logging.NOTSET)
 
 
 class PicoclawGatewayAuthTest(unittest.TestCase):
@@ -355,6 +560,80 @@ class PicoclawGatewayAuthTest(unittest.TestCase):
         url, kwargs = fake.calls[0]
         self.assertTrue(url.startswith("ws://127.0.0.1:18790/pico/ws?session_id="))
         self.assertEqual(kwargs["extra_headers"], {"Authorization": "Bearer raw-token"})
+
+    def test_gateway_identity_fails_closed_without_proc_or_listener_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / ".picoclaw.pid"
+            pid_file.write_text(json.dumps({"pid": 4242, "port": 18790}), encoding="utf-8")
+            with mock.patch.object(MODULE, "PID_FILE_PATH", pid_file), \
+                 mock.patch.object(MODULE, "_pid_alive", return_value=True), \
+                 mock.patch.object(MODULE, "_pid_process_looks_like_gateway", return_value=True), \
+                 mock.patch.object(MODULE, "_fetch_health_info", return_value={"status": "ok", "pid": 4242}), \
+                 mock.patch.object(MODULE, "_pid_owns_listening_socket", return_value=None):
+                self.assertFalse(MODULE.gateway_identity_verified("127.0.0.1", 18790))
+            with mock.patch.object(MODULE, "PID_FILE_PATH", pid_file), \
+                 mock.patch.object(MODULE, "_pid_alive", return_value=True), \
+                 mock.patch.object(MODULE, "_pid_process_looks_like_gateway", return_value=False), \
+                 mock.patch.object(MODULE, "_fetch_health_info", return_value={"status": "ok", "pid": 4242}), \
+                 mock.patch.object(MODULE, "_pid_owns_listening_socket", return_value=True):
+                self.assertFalse(MODULE.gateway_identity_verified("127.0.0.1", 18790))
+            pid_file.chmod(0o666)
+            with mock.patch.object(MODULE, "PID_FILE_PATH", pid_file), \
+                 mock.patch.object(MODULE, "_pid_alive", return_value=True), \
+                 mock.patch.object(MODULE, "_pid_process_looks_like_gateway", return_value=True), \
+                 mock.patch.object(MODULE, "_fetch_health_info", return_value={"status": "ok", "pid": 4242}), \
+                 mock.patch.object(MODULE, "_pid_owns_listening_socket", return_value=True):
+                self.assertFalse(MODULE.gateway_identity_verified("127.0.0.1", 18790))
+
+    def test_gateway_identity_validates_nonce_and_start_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / ".picoclaw.pid"
+            base_patches = (
+                mock.patch.object(MODULE, "PID_FILE_PATH", pid_file),
+                mock.patch.object(MODULE, "_pid_alive", return_value=True),
+                mock.patch.object(MODULE, "_pid_process_looks_like_gateway", return_value=True),
+                mock.patch.object(MODULE, "_pid_owns_listening_socket", return_value=True),
+            )
+            def check(pid_data, health_data, expected):
+                pid_file.write_text(json.dumps(pid_data), encoding="utf-8")
+                with base_patches[0], base_patches[1], base_patches[2], base_patches[3], \
+                     mock.patch.object(MODULE, "_fetch_health_info", return_value=health_data), \
+                     mock.patch.object(MODULE, "_pid_start_time_ticks", return_value=111):
+                    self.assertEqual(
+                        MODULE.gateway_identity_verified("127.0.0.1", 18790), expected,
+                    )
+            check(
+                {"pid": 4242, "port": 18790, "nonce": "abc"},
+                {"status": "ok", "pid": 4242, "nonce": "abc"}, True,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "nonce": "abc"},
+                {"status": "ok", "pid": 4242, "nonce": "other"}, False,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "nonce": "abc"},
+                {"status": "ok", "pid": 4242}, False,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "start_time": 111},
+                {"status": "ok", "pid": 4242}, True,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "start_time": 222},
+                {"status": "ok", "pid": 4242}, False,
+            )
+            check(
+                {"pid": 4242, "port": 18790},
+                {"status": "ok", "pid": 4242, "start_ticks": 222}, False,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "started_at": "2026-12-26T08:00:00Z"},
+                {"status": "ok", "pid": 4242, "started_at": "2026-12-26T08:00:00Z"}, True,
+            )
+            check(
+                {"pid": 4242, "port": 18790, "started_at": "2026-12-26T08:00:00Z"},
+                {"status": "ok", "pid": 4242, "started_at": "2026-12-26T09:00:00Z"}, False,
+            )
 
     def test_gateway_identity_requires_matching_health_pid_and_pid_file(self):
         class HealthHandler(http.server.BaseHTTPRequestHandler):

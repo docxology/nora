@@ -1,6 +1,12 @@
 #!/bin/sh
 # camera_init/run.sh — Initialize CSI camera sensor
 # Environment inputs: SKILL_METHOD (auto|sensor_test|manual)
+
+# Prepend the board SDK libraries so sensor_test also works standalone.
+SDK_LIBS="/root/libs_patch/tpu_sdk_libs:/root/libs_patch/lib:/root/libs_patch/middleware_v2:/root/libs_patch/middleware_v2_3rd:/root/libs_patch:/root/libs_patch/opencv:/lib:/lib64"
+LD_LIBRARY_PATH="$SDK_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+
 exec python3 - <<'PY'
 import json
 import os
@@ -70,6 +76,10 @@ emit({
     "video_device": video_device(),
     "method_used": METHOD,
     "status": "error",
-    "error": "sensor_test binary not found or sensor init failed",
+    "error": (
+        "sensor is not bound; manual method only re-checks the sensor and does not run sensor_test"
+        if METHOD == "manual"
+        else "sensor_test binary not found or sensor init failed"
+    ),
 }, 1)
 PY

@@ -12,8 +12,10 @@ folder, and only the Python standard library is used.
 
 import datetime as dt
 import json
+import os
 import random
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -43,57 +45,87 @@ def parse_skill_output(stdout):
     try:
         answer = json.loads(text)
     except json.JSONDecodeError:
-        answer = None
-    if isinstance(answer, dict):
-        return answer
-    for line in reversed(text.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            candidate = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(candidate, dict):
-            return candidate
+        pass
+    else:
+        if isinstance(answer, dict):
+            return answer
+        raise ValueError("skill output JSON must be an object")
     decoder = json.JSONDecoder()
     found = None
-    for index, char in enumerate(text):
-        if char != "{":
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start == -1:
+            break
+        previous = start - 1
+        while previous >= 0 and text[previous] in " \t\r\n":
+            previous -= 1
+        if previous >= 0 and text[previous] in "[,":
+            index = start + 1
             continue
         try:
-            candidate, _end = decoder.raw_decode(text, index)
+            candidate, end = decoder.raw_decode(text, start)
         except ValueError:
+            index = start + 1
             continue
         if isinstance(candidate, dict):
             found = candidate
+        index = max(end, start + 1)
     if found is not None:
         return found
     raise ValueError("skill output did not contain a JSON object")
 
 
+def _kill_process_group(process):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
 def run_skill_script(script, params, timeout=None, name=None):
     label = name or Path(script).parent.name
     limit = CALL_TIMEOUT if timeout is None else timeout
+    options = {}
+    if os.name == "posix":
+        options["start_new_session"] = True
+    process = subprocess.Popen(
+        [str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **options,
+    )
     try:
-        done = subprocess.run(
-            [str(script)],
-            input=json.dumps(params),
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=limit,
-        )
+        stdout, stderr = process.communicate(input=json.dumps(params), timeout=limit)
     except subprocess.TimeoutExpired as exc:
+        _kill_process_group(process)
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         raise SystemExit(f"{label}: timed out after {limit:g}s") from exc
-    if done.returncode != 0:
-        detail = (done.stderr or "").strip() or (done.stdout or "").strip()
+    if process.returncode != 0:
+        detail = (stderr or "").strip() or (stdout or "").strip()
         suffix = f": {detail[-500:]}" if detail else ""
-        raise SystemExit(f"{label}: exited with code {done.returncode}{suffix}")
+        raise SystemExit(f"{label}: exited with code {process.returncode}{suffix}")
     try:
-        answer = parse_skill_output(done.stdout)
+        answer = parse_skill_output(stdout)
     except ValueError as exc:
-        detail = (done.stderr or "").strip()
+        detail = (stderr or "").strip()
         suffix = f" (stderr: {detail[-500:]})" if detail else ""
         raise SystemExit(f"{label}: invalid JSON output: {exc}{suffix}") from exc
     if answer.get("status") == "error":
@@ -132,7 +164,7 @@ class Reactor:
 
 
 def main():
-    folder = Path(tempfile.mkdtemp(prefix="nora-bench-"))
+    folder = Path(tempfile.mkdtemp(prefix="nora-bench-", dir="/tmp"))
     try:
         learned = folder / "skills"
         (folder / "tables").mkdir()

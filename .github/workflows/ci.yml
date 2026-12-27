@@ -29,6 +29,9 @@ jobs:
       - name: Install test runner
         run: python -m pip install pytest==8.4.2
 
+      - name: Install documentation dependencies
+        run: python -m pip install --require-hashes --requirement requirements-docs.txt
+
       - name: Run Python tests
         run: python -m pytest tests -q
 

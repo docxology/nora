@@ -120,7 +120,10 @@ def _payload_task_data(response, source: str) -> dict:
 def _task_directory() -> Path:
     override = os.environ.get("PICOCLAW_TASK_DIR", "").strip()
     if override:
-        return Path(override)
+        path = Path(override)
+        if not path.is_absolute():
+            raise PermissionError(f"PICOCLAW_TASK_DIR must be absolute: {override}")
+        return path
     return default_runtime_dir() / "tasks"
 
 
@@ -321,6 +324,8 @@ async def main():
         while not back_key.is_pressed() and not app.need_exit():
             await asyncio.sleep(0.05)
 
+    cycle_task = None
+    back_task = None
     try:
         while not app.need_exit():
             if back_key.is_pressed():
@@ -358,9 +363,17 @@ async def main():
                 while back_key.is_pressed() and not app.need_exit():
                     await asyncio.sleep(0.02)
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Exit")
     finally:
+        pending_tasks = [
+            task for task in (cycle_task, back_task)
+            if task is not None and not task.done()
+        ]
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         stop_anim()
         led.close()
         disp.turn_off()

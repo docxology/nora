@@ -66,8 +66,32 @@ def iso_now():
     return utcnow().isoformat()
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _ensure_finite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite number")
+    if isinstance(value, dict):
+        for item in value.values():
+            _ensure_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _ensure_finite(item)
+    return value
+
+
+def _loads(value, default):
+    try:
+        parsed = json.loads(value, parse_constant=_reject_json_constant)
+        return _ensure_finite(parsed)
+    except (TypeError, ValueError):
+        return default
+
+
 def json_text(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
 
 
 def digest(value):
@@ -122,7 +146,10 @@ def open_field_db(repo_path):
     if not source.exists():
         return None
     try:
-        connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            f"file:{source}?mode=ro", uri=True, timeout=15.0,
+        )
+        connection.execute("PRAGMA busy_timeout=15000")
     except sqlite3.Error:
         return None
     connection.row_factory = sqlite3.Row
@@ -187,10 +214,7 @@ def ensure_tables(connection):
 def investigation_dict(row):
     item = dict(row)
     raw_headline = item.pop("headline_json", None)
-    try:
-        headline = json.loads(raw_headline) if raw_headline else {}
-    except (TypeError, ValueError):
-        headline = {}
+    headline = _loads(raw_headline, {}) if raw_headline else {}
     item["headline"] = headline if isinstance(headline, dict) else {}
     for column, key, expected in (
         ("findings_json", "findings", dict),
@@ -199,10 +223,7 @@ def investigation_dict(row):
         ("evidence_json", "evidence", list),
         ("internal_actions_json", "internal_actions", list),
     ):
-        try:
-            parsed = json.loads(item.pop(column))
-        except (KeyError, TypeError, ValueError):
-            parsed = None
+        parsed = _loads(item.pop(column, None), None)
         item[key] = parsed if isinstance(parsed, expected) else expected()
     return item
 
@@ -675,10 +696,7 @@ def peer_events(field_db, coordinates, window_days=PEER_WINDOW_DAYS, now=None):
     for row in rows:
         if str(row["signal_type"] or "").lower() not in {"contagion", "disease"}:
             continue
-        try:
-            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
-        except (TypeError, ValueError):
-            metadata = {}
+        metadata = _loads(row["metadata"], {}) if row["metadata"] else {}
         if not isinstance(metadata, dict):
             metadata = {}
         peer_id = str(row["peer_id"] or "")
@@ -885,12 +903,28 @@ def investigate_alert_calibration(ctx):
     field_id = profile["field_id"]
     moment = ctx.get("now") or utcnow()
     since = (moment - dt.timedelta(days=CALIBRATION_WINDOW_DAYS)).isoformat()
-    alerts = connection.execute(
+    thresholds = ctx.get("alert_thresholds") if isinstance(ctx.get("alert_thresholds"), dict) else {}
+    raised_at = None
+    if thresholds.get("raised"):
+        raised_at = parse_moment(thresholds.get("updated_at"))
+    rows = connection.execute(
         "SELECT id, kind, notified_at FROM proposals "
         "WHERE field_id=? AND kind='field_check' AND notified_at IS NOT NULL "
-        "AND notified_at>=? ORDER BY notified_at",
+        "AND COALESCE(delivery_status,'')<>'covered' AND notified_at>=? "
+        "ORDER BY notified_at",
         (field_id, since),
     ).fetchall()
+    alerts = []
+    for row in rows:
+        sent = parse_moment(row["notified_at"])
+        if not sent:
+            continue
+        # An alert sent before the threshold was raised says nothing about
+        # whether the new threshold is still too low. Counting it again would
+        # re-propose the same decision forever.
+        if raised_at is not None and sent < raised_at:
+            continue
+        alerts.append(row)
     if not alerts:
         return None
     operations = connection.execute(
@@ -926,7 +960,6 @@ def investigate_alert_calibration(ctx):
             answered += 1
             tally[label] += 1
             break
-    thresholds = ctx.get("alert_thresholds") if isinstance(ctx.get("alert_thresholds"), dict) else {}
     findings = {
         "alerts_sent": len(alerts),
         "alerts_answered": answered,

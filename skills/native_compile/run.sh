@@ -19,13 +19,22 @@ SOURCE = os.environ.get("SKILL_SOURCE_FILE", "/tmp/skill.cpp")
 OUTPUT = os.environ.get("SKILL_OUTPUT_BIN", "/tmp/skill.bin")
 LIBS = os.environ.get("SKILL_LIBS", "-lcvi_tdl -lcvi_ive_tpu -lcviruntime")
 TOOLCHAIN = os.environ.get("TOOLCHAIN", "/root/licheerv-toolchain/riscv64-linux-musl-x86_64/bin")
+COMPILE_TIMEOUT = 90
 
 LEGACY_SOURCES = ("/tmp/skill.cpp",)
 LEGACY_OUTPUTS = ("/tmp/skill.bin",)
 
+SYSTEM_ALIASES = set()
+for _alias, _target in (("/tmp", "/private/tmp"), ("/var", "/private/var")):
+    try:
+        if os.path.islink(_alias) and os.path.realpath(_alias) == _target:
+            SYSTEM_ALIASES.add(_alias)
+    except OSError:
+        pass
+
 
 def emit(payload, code):
-    print(json.dumps(payload))
+    print(json.dumps(payload, allow_nan=False))
     sys.exit(code)
 
 
@@ -34,7 +43,41 @@ def split_env(name):
     return [part.strip() for part in value.replace(",", os.pathsep).split(os.pathsep) if part.strip()]
 
 
+def has_symlink_component(path):
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        if current in SYSTEM_ALIASES:
+            continue
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
+def sanitize_root(candidate):
+    if not isinstance(candidate, str) or not candidate or any(ch in candidate for ch in ("\x00", "\n", "\r")):
+        return None
+    if not os.path.isabs(candidate) or ".." in candidate.split("/"):
+        return None
+    norm = os.path.normpath(candidate)
+    if norm == "/" or has_symlink_component(norm):
+        return None
+    try:
+        if os.path.lexists(norm) and not os.path.isdir(norm):
+            return None
+        return os.path.realpath(norm)
+    except OSError:
+        return None
+
+
 def approved_roots():
+    resolved = []
     raw_roots = []
     for var in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
         raw_roots.extend(split_env(var))
@@ -42,16 +85,50 @@ def approved_roots():
     if state_dir:
         raw_roots.append(os.path.join(state_dir, "media"))
     raw_roots.append("/tmp/nora")
-    raw_roots.append(os.path.join(tempfile.gettempdir(), "nora"))
-    resolved = []
     for root in raw_roots:
-        try:
-            real = os.path.realpath(root)
-        except OSError:
-            continue
+        real = sanitize_root(root)
         if real and real not in resolved:
             resolved.append(real)
     return resolved
+
+
+def ensure_dir_no_symlinks(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return False
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o700)
+            except OSError:
+                return False
+            try:
+                info = os.lstat(current)
+            except OSError:
+                return False
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def legacy_targets(paths):
+    allowed = set()
+    for item in paths:
+        norm = os.path.normpath(item)
+        if has_symlink_component(norm):
+            continue
+        try:
+            if os.path.isdir(norm):
+                continue
+            allowed.add(os.path.realpath(norm))
+        except OSError:
+            continue
+    return allowed
 
 
 def check_lexical(raw, label):
@@ -64,22 +141,40 @@ def check_lexical(raw, label):
     return raw
 
 
+def find_root(real_path, roots):
+    for root in roots:
+        try:
+            if os.path.commonpath([real_path, root]) == root:
+                return root
+        except ValueError:
+            continue
+    return None
+
+
 def resolve_confined(raw, label, legacy_paths):
     check_lexical(raw, label)
+    normalized = os.path.normpath(raw)
+    if has_symlink_component(normalized):
+        emit({
+            "status": "error",
+            "message": f"{label} must not be a symlink or contain symlinked components",
+            "label": raw,
+        }, 1)
     try:
-        real = os.path.realpath(raw)
+        real = os.path.realpath(normalized)
     except OSError as exc:
         emit({"status": "error", "message": f"Could not resolve {label}: {exc}"}, 1)
-    legacy = {os.path.realpath(path) for path in legacy_paths}
-    allowed = real in legacy
+    roots = approved_roots()
+    if real in roots:
+        emit({
+            "status": "error",
+            "message": f"{label} must name a file below allowed build roots, not a root directory",
+            "label": raw,
+        }, 1)
+    allowed = real in legacy_targets(legacy_paths)
     if not allowed:
-        for root in approved_roots():
-            try:
-                if os.path.commonpath([real, root]) == root:
-                    allowed = True
-                    break
-            except ValueError:
-                continue
+        root = find_root(real, roots)
+        allowed = root is not None and real != root
     if not allowed:
         emit({"status": "error", "message": f"{label} is outside allowed build roots", label: raw}, 1)
     if os.path.islink(raw):
@@ -100,27 +195,12 @@ output_real = resolve_confined(OUTPUT, "output_bin", LEGACY_OUTPUTS)
 if output_real == source_real:
     emit({"status": "error", "message": "Output binary must differ from source file", "binary": OUTPUT}, 1)
 if os.path.lexists(output_real):
-    if os.path.islink(output_real) or not os.path.isfile(output_real):
-        emit({"status": "error", "message": "Output binary must be a regular file path", "binary": OUTPUT}, 1)
     try:
-        if not stat.S_ISREG(os.lstat(output_real).st_mode):
-            emit({"status": "error", "message": "Output binary must be a regular file path", "binary": OUTPUT}, 1)
+        info = os.lstat(output_real)
     except OSError as exc:
         emit({"status": "error", "message": f"Could not inspect output binary: {exc}", "binary": OUTPUT}, 1)
-
-output_parent = os.path.dirname(output_real)
-try:
-    os.makedirs(output_parent, mode=0o700, exist_ok=True)
-except OSError as exc:
-    emit({"status": "error", "message": f"Could not create output directory: {exc}", "binary": OUTPUT}, 1)
-if not os.path.isdir(output_parent):
-    emit({"status": "error", "message": "Output directory is not a directory", "binary": OUTPUT}, 1)
-
-compiler = os.path.join(TOOLCHAIN, "g++")
-if not (os.path.isfile(compiler) and os.access(compiler, os.X_OK)):
-    compiler = shutil.which("g++")
-if not compiler:
-    emit({"status": "error", "message": "No C++ compiler found in toolchain or system PATH"}, 1)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        emit({"status": "error", "message": "Output binary must be a regular file path", "binary": OUTPUT}, 1)
 
 try:
     extra_libs = shlex.split(LIBS)
@@ -134,6 +214,25 @@ for token in extra_libs:
             "libs": LIBS,
             "rejected": token,
         }, 1)
+
+compiler = os.path.join(TOOLCHAIN, "g++")
+if not (os.path.isfile(compiler) and os.access(compiler, os.X_OK)):
+    compiler = shutil.which("g++")
+if not compiler:
+    emit({"status": "error", "message": "No C++ compiler found in toolchain or system PATH"}, 1)
+
+output_parent = os.path.dirname(output_real)
+if not ensure_dir_no_symlinks(output_parent):
+    emit({"status": "error", "message": "Could not create output directory safely", "binary": OUTPUT}, 1)
+if not os.path.isdir(output_parent):
+    emit({"status": "error", "message": "Output directory is not a directory", "binary": OUTPUT}, 1)
+if has_symlink_component(OUTPUT):
+    emit({"status": "error", "message": "output_bin must not be a symlink or contain symlinked components", "binary": OUTPUT}, 1)
+try:
+    if os.path.realpath(os.path.normpath(OUTPUT)) != output_real:
+        emit({"status": "error", "message": "Output directory changed during validation", "binary": OUTPUT}, 1)
+except OSError as exc:
+    emit({"status": "error", "message": f"Could not resolve output binary: {exc}", "binary": OUTPUT}, 1)
 
 staging_dir = None
 try:
@@ -153,7 +252,23 @@ try:
     ] + extra_libs + ["-lpthread", "-ldl"]
 
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, errors="replace")
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=COMPILE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = exc.stderr or exc.stdout or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "replace")
+        emit({
+            "status": "error",
+            "message": "Compilation timed out",
+            "timeout": COMPILE_TIMEOUT,
+            "detail": detail[-1000:],
+        }, 1)
     except OSError as exc:
         emit({"status": "error", "message": f"Could not run compiler: {exc}"}, 1)
     if proc.returncode != 0:
@@ -173,8 +288,10 @@ try:
 
     try:
         os.chmod(staged_output, 0o700)
-        if os.path.lexists(output_real) and (os.path.islink(output_real) or os.path.isdir(output_real)):
-            emit({"status": "error", "message": "Output binary must be a regular file path", "binary": OUTPUT}, 1)
+        if os.path.lexists(output_real):
+            info = os.lstat(output_real)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                emit({"status": "error", "message": "Output binary must be a regular file path", "binary": OUTPUT}, 1)
         os.replace(staged_output, output_real)
     except OSError as exc:
         emit({"status": "error", "message": f"Could not install output binary: {exc}", "binary": OUTPUT}, 1)

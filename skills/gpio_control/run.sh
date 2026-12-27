@@ -16,10 +16,28 @@ PY
     exit 1
 }
 
+realpath_of() {
+    python3 - "$1" <<'PY'
+import os, sys
+print(os.path.realpath(sys.argv[1]))
+PY
+}
+
+check_gpio_path() {
+    target="$1"
+    label="$2"
+    real="$(realpath_of "$target")" || fail "${label} could not be resolved"
+    case "$real" in
+        /sys/devices/*|/sys/class/gpio|/sys/class/gpio/*) ;;
+        *) fail "${label} must resolve under /sys/devices or /sys/class/gpio" ;;
+    esac
+}
+
 case "$PIN" in
     ''|*[!0-9]*) fail "pin must be a non-negative integer" ;;
+    0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;;
+    *) fail "pin is out of range" ;;
 esac
-[ "${#PIN}" -le 4 ] || fail "pin is out of range"
 [ "$PIN" -le 4095 ] || fail "pin is out of range"
 
 case "$DIR" in
@@ -35,8 +53,11 @@ if [ "$DIR" = "out" ]; then
 fi
 
 GPIO_PATH="${GPIO_ROOT}/gpio${PIN}"
+if [ -e "$GPIO_ROOT" ] || [ -L "$GPIO_ROOT" ]; then
+    check_gpio_path "$GPIO_ROOT" "GPIO root"
+fi
 if [ -L "$GPIO_PATH" ]; then
-    fail "gpio path must not be a symlink"
+    check_gpio_path "$GPIO_PATH" "gpio path"
 fi
 
 # Export pin if not already exported
@@ -60,9 +81,7 @@ fi
 if [ ! -d "$GPIO_PATH" ]; then
     fail "pin export failed"
 fi
-if [ -L "$GPIO_PATH" ]; then
-    fail "gpio path must not be a symlink"
-fi
+check_gpio_path "$GPIO_PATH" "gpio path"
 if [ -L "${GPIO_PATH}/direction" ] || [ -L "${GPIO_PATH}/value" ]; then
     fail "gpio attribute must not be a symlink"
 fi

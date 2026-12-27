@@ -22,15 +22,17 @@ Captures a frame using the native Cvitek ISP binaries. Extremely low RAM footpri
 
 ### Inputs
 *   `SKILL_OUTPUT`: Path to save the image (Default: /tmp/capture.jpg). Must be
-    absolute, contain no `..` traversal, and resolve under configured
-    media/capture roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`,
-    `NORA_MEDIA_DIR`, `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the
-    dedicated `/tmp/nora` root, or the exact legacy capture files
+    absolute, contain no `..` traversal, and resolve under symlink-free
+    configured media/capture roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`,
+    `NORA_MEDIA_DIR`, `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the fixed
+    symlink-free `/tmp/nora` root, or the exact legacy capture files
     (`/tmp/capture.jpg`, `/tmp/test_photo.jpg`, `/tmp/test_capture.jpg`,
-    `/tmp/sync_frame.jpg`, `/tmp/frame.jpg`); symlink targets and arbitrary
-    `/tmp` files are refused.
-*   `SKILL_WIDTH`: Image width (Default: 1920), positive integer
-*   `SKILL_HEIGHT`: Image height (Default: 1080), positive integer
+    `/tmp/sync_frame.jpg`, `/tmp/frame.jpg`). `TMPDIR` is never trusted;
+    symlinked roots/components/legacy files, root directory paths, symlink
+    targets, and arbitrary `/tmp` files are refused. Missing subdirectories
+    under approved roots are created without following symlinks.
+*   `SKILL_WIDTH`: Image width (Default: 1920), positive ASCII integer
+*   `SKILL_HEIGHT`: Image height (Default: 1080), positive ASCII integer
 
 ### Behavior
 Capture binaries are run with a fresh temporary output path. Success is

@@ -65,13 +65,19 @@ Copy only the skills the host can actually use. A cloud VM wants
 `research_agent`, `monitor_summary`, `validate_skill`, and whatever domain pack
 and adapter you run; it has no use for `capture_image`.
 
-Both systemd units load `/opt/nora/nora.env` through
-`EnvironmentFile=-/opt/nora/nora.env`. Start from `deploy/cloud.env.example`
-and keep the file mode `0600` if you add `NORA_API_TOKEN`. The units set
-`NORA_STATE_DIR=/opt/nora/state`,
+Both systemd units define the `/opt/nora` defaults with `Environment=` and then
+load `/opt/nora/nora.env` through `EnvironmentFile=-/opt/nora/nora.env`, so
+values in `nora.env` override those defaults. Start from
+`deploy/cloud.env.example` and keep the file mode `0600` if you add
+`NORA_API_TOKEN`. The defaults are `NORA_STATE_DIR=/opt/nora/state`,
 `NORA_EVIDENCE_JOURNAL=/opt/nora/state/experiments.jsonl`, and
-`NORA_JOURNAL_DIRS=/opt/nora/monitors`, and allow writes under
-`/opt/nora/state` and `/opt/nora/monitors` (`ReadWritePaths`).
+`NORA_JOURNAL_DIRS=/opt/nora/monitors`, and both units allow writes under
+`/opt/nora/state` and `/opt/nora/monitors` (`ReadWritePaths`). Because
+`ProtectSystem=strict` leaves every other path read-only and `ProtectHome=true`
+hides `/root` and `/home`, relocating any of those paths in `nora.env`
+requires updating `ReadWritePaths=` in both units (for example through a
+systemd drop-in) to include the new state, monitors, and evidence-journal
+locations.
 
 ## Systemd
 
@@ -109,10 +115,10 @@ Every fifteen minutes, it attempts up to three questions with a 20-second
 cooperative analysis budget. A 120-second service timeout also stops a stuck
 child process. Systemd serializes this service, so a slow cycle does not create
 overlapping copies. The service loads `/opt/nora/nora.env` like the executor
-and shares `/opt/nora/state/experiments.jsonl` with it. Research state is
-retained in `/opt/nora/state/research` unless `NORA_STATE_DIR` overrides it;
-new measurements belong in `/opt/nora/monitors`. The timer adds a randomized
-delay and replays missed runs after downtime.
+and shares `/opt/nora/state/experiments.jsonl` with it. Research state is kept
+in `<NORA_STATE_DIR>/research` (`/opt/nora/state/research` by default); new
+measurements belong in `/opt/nora/monitors`. The timer adds a randomized delay
+and replays missed runs after downtime.
 
 Read the findings at any time:
 
@@ -130,8 +136,9 @@ Goidanich repository are required by this service.
 The BusyBox vineyard boards already schedule research through
 `vineyard_guard_tick.sh`. Do not add this timer or a second research task to
 those boards. On another non-systemd executor, use the bounded example in
-`tasks/029_autonomous_research_cycle.yaml`, adjusting its paths and setting
-`status: pending` when starting the study.
+`tasks/029_autonomous_research_cycle.yaml`: its source paths target the board,
+so adjust them for the host (the container image already rewrites them under
+`/opt/nora`) and set `status: pending` when starting the study.
 
 ## Container
 
@@ -150,7 +157,11 @@ The image is Python-based rather than `scratch`: the executor is static, but
 the skills it runs are Python scripts, so the runtime needs an interpreter. It
 ships `program.yaml` and the off-board defaults, and writes state, results, and
 the evidence journal under `/opt/nora/state`; mount that path (and
-`/opt/nora/monitors` for incoming journals) to keep progress across runs.
+`/opt/nora/monitors` for incoming journals) to keep progress across runs. It
+also copies `tasks/029_autonomous_research_cycle.yaml` and rewrites its board
+paths at build time to `/opt/nora/state/research`, `/opt/nora/monitors`, and
+`/opt/nora/state/experiments.jsonl`, so the task shipped in the image matches
+the container layout and the research service's state root.
 
 ## Oracle Cloud (Ampere A1, always-free tier)
 

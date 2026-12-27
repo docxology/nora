@@ -136,13 +136,45 @@ def test_build_replaces_previous_generated_site(tmp_path: Path) -> None:
     builder = load_builder()
     root = make_tutorial_repo(tmp_path)
     output = tmp_path / "site"
-    output.mkdir()
-    (output / ".nojekyll").write_text("", encoding="utf-8")
+    pages = builder.build(root, output)
+    assert len(pages) == 1
+    assert (output / builder.SITE_MARKER_NAME).is_file()
     (output / "stale.html").write_text("stale", encoding="utf-8")
     pages = builder.build(root, output)
     assert len(pages) == 1
     assert (output / "index.html").is_file()
     assert not (output / "stale.html").exists()
+
+
+def test_build_refuses_foreign_nojekyll_directory(tmp_path: Path) -> None:
+    builder = load_builder()
+    root = make_tutorial_repo(tmp_path)
+    output = tmp_path / "foreign"
+    output.mkdir()
+    (output / ".nojekyll").write_text("", encoding="utf-8")
+    (output / "index.html").write_text("other site", encoding="utf-8")
+    with pytest.raises(ValueError):
+        builder.build(root, output)
+    assert (output / "index.html").read_text(encoding="utf-8") == "other site"
+    assert not (output / builder.SITE_MARKER_NAME).exists()
+
+    wrong_marker = tmp_path / "wrong-marker"
+    wrong_marker.mkdir()
+    (wrong_marker / builder.SITE_MARKER_NAME).write_text("not ours\n", encoding="utf-8")
+    (wrong_marker / "keep.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError):
+        builder.build(root, wrong_marker)
+    assert (wrong_marker / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_malformed_urls_are_dropped_without_crashing() -> None:
+    builder = load_builder()
+    assert builder._safe_url("http://[::1") is False
+    assert builder._safe_url("//[") is False
+    rendered = builder.sanitize_html('<a href="http://[::1">bad</a><img src="//[">')
+    assert "href=" not in rendered
+    assert "src=" not in rendered
+    assert "bad" in rendered
 
 
 def test_build_refuses_symlink_output(tmp_path: Path) -> None:

@@ -28,5 +28,8 @@ tries a simple read, and returns compact JSON. For a known sensor, promote a
 dedicated skill with the correct conversion formula.
 
 `bus` must look like `/dev/i2c-1` (or a bus number) and `address` like `0x44`;
-other values are rejected. Missing `i2c-tools` returns `status: "error"` and a
-failed read returns `status: "offline"` with a bus scan; both exit nonzero.
+other values are rejected. The numeric bus number is extracted and passed to
+`i2cget`/`i2cdetect` (never the raw `/dev/i2c-N` path). `i2cget` and `i2cdetect`
+run with timeouts; a timed-out or unstartable command returns JSON errors.
+Missing `i2c-tools` returns `status: "error"` and a failed read returns
+`status: "offline"` with a bus scan; both exit nonzero.

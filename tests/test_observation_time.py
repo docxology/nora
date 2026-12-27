@@ -141,6 +141,20 @@ def test_the_day_follows_the_person_s_clock_not_utc():
     assert said("avui", now="2026-05-13T22:30:00+00:00", timezone="Europe/Madrid")["day"] == "2026-05-14"
 
 
+def test_an_unknown_timezone_is_an_error():
+    with pytest.raises(ValueError, match="timezone"):
+        said("ahir", timezone="Not/AZone")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SKILL_")}
+    env.update({"SKILL_TEXT": "ahir", "SKILL_NOW": NOW, "SKILL_TIMEZONE": "Not/AZone"})
+    out = subprocess.run(
+        [str(MODULE_PATH.with_name("run.sh"))], env=env, capture_output=True, text=True,
+    )
+    assert out.returncode == 1
+    result = json.loads(out.stdout)
+    assert result["status"] == "error"
+    assert "timezone" in result["message"].lower()
+
+
 def test_a_day_passed_by_the_caller_wins_and_says_so():
     result = said("cap símptoma", explicit="2026-05-10")
     assert (result["source"], result["day"], result["precision"]) == ("given", "2026-05-10", "day")

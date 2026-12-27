@@ -410,21 +410,25 @@ The compiled RISC-V gateway is deployed to:
 /opt/picoclaw/picoclaw
 ```
 
-Current deployed gateway checksum (authoritative deployment record:
-[`docs/picoclaw-gateway-board-sync.md`](docs/picoclaw-gateway-board-sync.md);
-rebuilds may produce a different checksum):
+Deployment checksums below are the pre-PR board snapshot (recorded 2026-08-01
+before this PR's audit fixes; authoritative deployment record:
+[`docs/picoclaw-gateway-board-sync.md`](docs/picoclaw-gateway-board-sync.md)).
+Rebuilds may produce different checksums, and `nano-os-agent` and
+`skills/proactive_field_agent/run.py` changed in this PR.
+
+Pre-PR deployed gateway checksum:
 
 ```text
 240231327d8119beb1353dbb37c61a49a76f0236f015eac502de5485acab7607
 ```
 
-Current deployed launcher checksum:
+Pre-PR deployed launcher checksum:
 
 ```text
 97a9f756b8d384ce0ab4dc464f6d966b79a8a781cd7916c5b95c4f71f72ad1c6
 ```
 
-Current deployed nano-os-agent checksum:
+Pre-PR deployed nano-os-agent checksum:
 
 ```text
 c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3ed10a8415
@@ -448,4 +452,5 @@ vineyard skills are listed
 nano-os-agent skills directory exists
 ```
 
-The currently verified board satisfies these checks.
+The board deployment recorded on 2026-08-01 satisfied these checks; rerun them
+after applying this PR's patches and rebuilding.

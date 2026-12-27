@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -40,6 +42,18 @@ def test_parse_skill_output_accepts_logs_before_json() -> None:
         bench.parse_skill_output("no json here")
 
 
+def test_parse_skill_output_does_not_return_nested_objects() -> None:
+    bench = load_bench()
+    nested = '{"status": "success", "result": {"ok": true}}\ntrailing log\n'
+    assert bench.parse_skill_output(nested) == {"status": "success", "result": {"ok": True}}
+    pretty = 'booting\n{\n  "status": "success",\n  "result": {"ok": true}\n}\n'
+    assert bench.parse_skill_output(pretty) == {"status": "success", "result": {"ok": True}}
+    with pytest.raises(ValueError):
+        bench.parse_skill_output('[{"status": "success"}]')
+    with pytest.raises(ValueError):
+        bench.parse_skill_output('log line\n[{"status": "success"}]\n')
+
+
 def test_run_skill_script_checks_returncode_stderr_and_timeout(tmp_path: Path) -> None:
     bench = load_bench()
     noisy = make_script(tmp_path / "noisy", "printf 'log line\\n'\nprintf '{\"status\":\"success\",\"value\":4}\\n'\n")
@@ -55,3 +69,19 @@ def test_run_skill_script_checks_returncode_stderr_and_timeout(tmp_path: Path) -
     with pytest.raises(SystemExit) as timeout:
         bench.run_skill_script(slow, {}, timeout=0.2)
     assert "timed out" in str(timeout.value)
+
+
+def test_timeout_kills_child_process_group(tmp_path: Path) -> None:
+    bench = load_bench()
+    marker = tmp_path / "child-survived"
+    script = make_script(
+        tmp_path / "spawner",
+        f"(sleep 1; touch {shlex.quote(str(marker))}) &\nwait\n",
+    )
+    started = time.monotonic()
+    with pytest.raises(SystemExit) as timeout:
+        bench.run_skill_script(script, {}, timeout=0.2)
+    assert "timed out" in str(timeout.value)
+    assert time.monotonic() - started < 2.0
+    time.sleep(1.2)
+    assert not marker.exists()

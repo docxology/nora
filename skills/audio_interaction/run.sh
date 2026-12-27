@@ -2,9 +2,12 @@
 # SKILL_ACTION, SKILL_DURATION, SKILL_OUTPUT_PATH (with legacy aliases)
 
 exec python3 - <<'PY'
+import errno
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,9 +26,17 @@ LEGACY_AUDIO_FILES = (
     "/tmp/test_mic.wav",
 )
 
+SYSTEM_ALIASES = set()
+for _alias, _target in (("/tmp", "/private/tmp"), ("/var", "/private/var")):
+    try:
+        if os.path.islink(_alias) and os.path.realpath(_alias) == _target:
+            SYSTEM_ALIASES.add(_alias)
+    except OSError:
+        pass
+
 
 def emit(payload, code=0):
-    print(json.dumps(payload))
+    print(json.dumps(payload, allow_nan=False))
     sys.exit(code)
 
 
@@ -34,79 +45,233 @@ def split_env(name):
     return [part.strip() for part in value.replace(",", os.pathsep).split(os.pathsep) if part.strip()]
 
 
-def allowed_write_roots():
-    raw_roots = []
-    for var in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
-        raw_roots.extend(split_env(var))
-    state_dir = os.environ.get("NORA_STATE_DIR", "").strip()
-    if state_dir:
-        raw_roots.append(os.path.join(state_dir, "media"))
-    raw_roots.append("/tmp/nora")
-    raw_roots.append(os.path.join(tempfile.gettempdir(), "nora"))
-    resolved = []
-    for root in raw_roots:
+def has_symlink_component(path):
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        if current in SYSTEM_ALIASES:
+            continue
         try:
-            real = os.path.realpath(root)
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
         except OSError:
-            continue
-        if real and real not in resolved:
-            resolved.append(real)
-    return resolved
-
-
-def path_in_roots(real_path, roots):
-    for root in roots:
-        try:
-            if os.path.commonpath([real_path, root]) == root:
-                return True
-        except ValueError:
-            continue
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
     return False
 
 
-def confined_target(path):
+def sanitize_root(raw):
+    if not isinstance(raw, str) or not raw or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        return None
+    if not os.path.isabs(raw) or ".." in raw.split("/"):
+        return None
+    norm = os.path.normpath(raw)
+    if norm == "/" or has_symlink_component(norm):
+        return None
+    try:
+        if os.path.lexists(norm) and not os.path.isdir(norm):
+            return None
+        return os.path.realpath(norm)
+    except OSError:
+        return None
+
+
+def allowed_write_roots():
+    resolved = []
+    for var in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
+        for raw in split_env(var):
+            real = sanitize_root(raw)
+            if real and real not in resolved:
+                resolved.append(real)
+    state_dir = os.environ.get("NORA_STATE_DIR", "").strip()
+    if state_dir:
+        real = sanitize_root(os.path.join(state_dir, "media"))
+        if real and real not in resolved:
+            resolved.append(real)
+    fixed = sanitize_root("/tmp/nora")
+    if fixed and fixed not in resolved:
+        resolved.append(fixed)
+    return resolved
+
+
+def find_root(real_path, roots):
+    for root in roots:
+        try:
+            if os.path.commonpath([real_path, root]) == root:
+                return root
+        except ValueError:
+            continue
+    return None
+
+
+def ensure_dir_no_symlinks(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return False
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o700)
+            except OSError:
+                return False
+            try:
+                info = os.lstat(current)
+            except OSError:
+                return False
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def legacy_targets(suffix=""):
+    allowed = set()
+    for item in LEGACY_AUDIO_FILES:
+        candidate = item + suffix
+        norm = os.path.normpath(candidate)
+        if has_symlink_component(norm):
+            continue
+        try:
+            if os.path.isdir(norm):
+                continue
+            allowed.add(os.path.realpath(norm))
+        except OSError:
+            continue
+    return allowed
+
+
+def lexical_file_path(path):
     if not isinstance(path, str) or not path or any(ch in path for ch in ("\x00", "\n", "\r")):
         return None
     if not os.path.isabs(path) or ".." in path.split("/"):
         return None
-    absolute = os.path.normpath(path)
-    base = os.path.basename(absolute)
-    parent = os.path.dirname(absolute)
-    if base in ("", ".", "..") or not os.path.isdir(parent):
+    if path.endswith("/"):
         return None
-    real_target = os.path.join(os.path.realpath(parent), base)
-    if os.path.islink(absolute) or os.path.islink(real_target) or os.path.isdir(real_target):
+    normalized = os.path.normpath(path)
+    if os.path.basename(normalized) in ("", ".", ".."):
         return None
-    if real_target in {os.path.realpath(item) for item in LEGACY_AUDIO_FILES}:
-        return absolute
-    if path_in_roots(real_target, allowed_write_roots()):
-        return absolute
-    return None
+    return normalized
+
+
+def confined_target(path):
+    normalized = lexical_file_path(path)
+    if normalized is None:
+        return None
+    if has_symlink_component(normalized):
+        return None
+    try:
+        real_target = os.path.realpath(normalized)
+    except OSError:
+        return None
+    roots = allowed_write_roots()
+    if real_target in roots:
+        return None
+    if real_target in legacy_targets():
+        parent = os.path.dirname(normalized)
+        if has_symlink_component(parent) or not os.path.isdir(parent):
+            return None
+        if os.path.lexists(normalized):
+            try:
+                info = os.lstat(normalized)
+            except OSError:
+                return None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                return None
+        return normalized
+    root = find_root(real_target, roots)
+    if root is None or real_target == root:
+        return None
+    if not ensure_dir_no_symlinks(os.path.dirname(real_target)):
+        return None
+    if has_symlink_component(normalized):
+        return None
+    try:
+        if os.path.realpath(normalized) != real_target:
+            return None
+    except OSError:
+        return None
+    if not os.path.isdir(os.path.dirname(normalized)):
+        return None
+    if os.path.lexists(normalized):
+        try:
+            info = os.lstat(normalized)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+    return normalized
 
 
 def confined_pid_path(pid_path):
-    if not isinstance(pid_path, str) or not pid_path or any(ch in pid_path for ch in ("\x00", "\n", "\r")):
-        return False
-    if not os.path.isabs(pid_path) or ".." in pid_path.split("/"):
-        return False
-    base = os.path.basename(pid_path)
-    parent = os.path.dirname(pid_path)
-    if base in ("", ".", "..") or not os.path.isdir(parent):
-        return False
-    real_pid = os.path.join(os.path.realpath(parent), base)
-    if os.path.islink(pid_path) or os.path.islink(real_pid):
-        return False
-    if real_pid in {os.path.realpath(item + ".pid") for item in LEGACY_AUDIO_FILES}:
-        return True
-    return path_in_roots(real_pid, allowed_write_roots())
+    normalized = lexical_file_path(pid_path)
+    if normalized is None or has_symlink_component(normalized):
+        return None
+    try:
+        real_pid = os.path.realpath(normalized)
+    except OSError:
+        return None
+    roots = allowed_write_roots()
+    if real_pid in roots:
+        return None
+    if real_pid in legacy_targets(".pid"):
+        parent = os.path.dirname(normalized)
+        if has_symlink_component(parent) or not os.path.isdir(parent):
+            return None
+        return normalized
+    root = find_root(real_pid, roots)
+    if root is None or real_pid == root:
+        return None
+    if not os.path.isdir(os.path.dirname(normalized)):
+        return None
+    return normalized
 
 
 def looks_like_arecord(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as handle:
-            return b"arecord" in handle.read()
+            raw = handle.read()
     except OSError:
-        return True
+        return False
+    except Exception:
+        return False
+    argv = [part for part in raw.split(b"\x00") if part]
+    if not argv:
+        return False
+    argv0 = argv[0].decode("utf-8", "surrogateescape")
+    return os.path.basename(argv0) == "arecord"
+
+
+def read_pid_file(pid_path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(pid_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "pid file must not be a symlink"
+        return None, "no background recording pid found"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return None, "pid file must be a regular file"
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as handle:
+            raw = handle.read(64).strip()
+    except Exception:
+        return None, "no background recording pid found"
+    if not re.fullmatch(r"[0-9]+", raw or ""):
+        return None, "no background recording pid found"
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, "no background recording pid found"
 
 
 def main():
@@ -116,25 +281,27 @@ def main():
     if target is None:
         emit({"status": "error", "message": "output_path is outside allowed media roots", "path": OUTPUT_PATH}, 1)
     pid_path = target + ".pid"
+    if os.path.islink(pid_path):
+        emit({"status": "error", "message": "pid file must not be a symlink", "path": target}, 1)
     if not confined_pid_path(pid_path):
         emit({"status": "error", "message": "pid file path is outside allowed media roots", "path": target}, 1)
 
     if ACTION == "stop":
-        if os.path.islink(pid_path):
-            emit({"status": "error", "message": "pid file must not be a symlink", "path": target}, 1)
-        try:
-            with open(pid_path, "r", encoding="utf-8") as handle:
-                pid = int(handle.read().strip())
-        except Exception:
-            emit({"status": "error", "message": "no background recording pid found", "path": target}, 1)
+        pid, pid_error = read_pid_file(pid_path)
+        if pid is None:
+            emit({"status": "error", "message": pid_error, "path": target}, 1)
+        if pid <= 1 or pid > 2147483647:
+            emit({"status": "error", "message": "recorded pid must be greater than 1; refusing to kill", "pid": pid, "path": target}, 1)
         try:
             os.kill(pid, 0)
-        except OSError:
+        except ProcessLookupError:
             try:
                 os.unlink(pid_path)
             except OSError:
                 pass
             emit({"status": "error", "message": "background recording is not running", "pid": pid, "path": target}, 1)
+        except OSError as exc:
+            emit({"status": "error", "message": f"could not inspect recorded pid: {exc}", "pid": pid, "path": target}, 1)
         if not looks_like_arecord(pid):
             emit({"status": "error", "message": "recorded pid does not belong to arecord; refusing to kill", "pid": pid}, 1)
         try:
@@ -147,7 +314,7 @@ def main():
             pass
         emit({"status": "stopped", "path": target, "pid": pid})
 
-    if not DURATION.isdigit():
+    if not re.fullmatch(r"[0-9]+", DURATION):
         emit({"status": "error", "message": "duration must be a non-negative integer", "duration": DURATION}, 1)
     duration = int(DURATION)
 
@@ -167,14 +334,16 @@ def main():
         }, 1)
 
     if duration == 0:
-        try:
-            with open(pid_path, "r", encoding="utf-8") as handle:
-                old_pid = int(handle.read().strip())
-            os.kill(old_pid, 0)
-            if looks_like_arecord(old_pid):
-                emit({"status": "error", "message": "a background recording is already running", "pid": old_pid, "path": target}, 1)
-        except Exception:
-            pass
+        if os.path.islink(pid_path):
+            emit({"status": "error", "message": "pid file must not be a symlink", "path": target}, 1)
+        old_pid, _old_error = read_pid_file(pid_path)
+        if old_pid is not None and 1 < old_pid <= 2147483647:
+            try:
+                os.kill(old_pid, 0)
+                if looks_like_arecord(old_pid):
+                    emit({"status": "error", "message": "a background recording is already running", "pid": old_pid, "path": target}, 1)
+            except OSError:
+                pass
         try:
             os.unlink(pid_path)
         except OSError:

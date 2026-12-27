@@ -20,33 +20,10 @@ PY
     exit 1
 }
 
-digest_tree() {
-    python3 - "$1" <<'PY'
-import hashlib, os, stat, sys
-root = sys.argv[1]
-digest = hashlib.sha256()
-for base, dirs, files in os.walk(root, followlinks=False):
-    dirs.sort()
-    files.sort()
-    rel_base = os.path.relpath(base, root)
-    digest.update(b"D:" + rel_base.encode("utf-8", "surrogateescape") + b"\0")
-    for name in dirs:
-        path = os.path.join(base, name)
-        if os.path.islink(path):
-            raise SystemExit("symlink in tree: " + os.path.relpath(path, root))
-    for name in files:
-        path = os.path.join(base, name)
-        rel = os.path.relpath(path, root)
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise SystemExit("non-regular file in tree: " + rel)
-        digest.update(b"F:" + rel.encode("utf-8", "surrogateescape") + b":" + oct(stat.S_IMODE(st.st_mode)).encode() + b"\0")
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(65536), b""):
-                digest.update(chunk)
-print(digest.hexdigest())
-PY
-}
+# Strip trailing slashes before checking -L: "link/" is not reported as a link.
+while [ "$CANDIDATE" != "/" ] && [ "${CANDIDATE%/}" != "$CANDIDATE" ]; do
+    CANDIDATE="${CANDIDATE%/}"
+done
 
 if [ -z "$CANDIDATE" ] || [ -z "$TARGET_NAME" ]; then
     fail "candidate_path and target_name are required"
@@ -64,72 +41,327 @@ fi
 if [ ! -f "$CANDIDATE/SKILL.md" ] || [ -L "$CANDIDATE/SKILL.md" ]; then
     fail "candidate skill directory or SKILL.md missing"
 fi
-CANDIDATE_REAL="$(CDPATH= cd -- "$CANDIDATE" && pwd -P)"
 
-if [ -n "$(find "$CANDIDATE_REAL" -type l -print 2>/dev/null | head -n 1)" ]; then
-    fail "candidate contains symlinks"
-fi
-if [ -n "$(find "$CANDIDATE_REAL" ! -type f ! -type d -print 2>/dev/null | head -n 1)" ]; then
-    fail "candidate contains special files"
-fi
+exec python3 - "$CANDIDATE" "$TARGET_NAME" "$BASE_DIR" "$VALIDATOR" <<'PY'
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
 
-TARGET="${BASE_DIR}/${TARGET_NAME}"
-if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
-    fail "target already exists" "$TARGET" "$TARGET_NAME"
-fi
+CANDIDATE, TARGET_NAME, BASE_DIR, VALIDATOR = sys.argv[1:5]
+TARGET = os.path.join(BASE_DIR, TARGET_NAME)
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+MAX_FILE_BYTES = 16 * 1024 * 1024
 
-STAGE="$(mktemp -d "${BASE_DIR}/.${TARGET_NAME}.stage.XXXXXX")" || fail "could not create staging directory"
-cleanup() {
-    if [ -n "${STAGE:-}" ] && [ -d "$STAGE" ]; then
-        rm -rf -- "$STAGE"
-    fi
-}
-trap cleanup 0 HUP INT TERM
 
-cp -R "$CANDIDATE_REAL"/. "$STAGE"/ || fail "could not copy candidate snapshot" "$TARGET" "$TARGET_NAME"
-if [ -n "$(find "$STAGE" -type l -print 2>/dev/null | head -n 1)" ]; then
-    fail "candidate snapshot contains symlinks" "$TARGET" "$TARGET_NAME"
-fi
+class PromoteError(Exception):
+    pass
 
-BEFORE="$(digest_tree "$STAGE")" || fail "could not hash candidate snapshot" "$TARGET" "$TARGET_NAME"
 
-INPUT="$(python3 -c 'import json,sys; print(json.dumps({"candidate_path": sys.argv[1]}))' "$STAGE")"
-set +e
-VERDICT="$(printf '%s\n' "$INPUT" | python3 "$VALIDATOR" 2>&1)"
-VALIDATE_STATUS=$?
-set -e
-if [ "$VALIDATE_STATUS" -ne 0 ]; then
-    MSG="$(printf '%s' "$VERDICT" | python3 -c 'import json,sys
-raw = sys.stdin.read()
+def fail_json(message):
+    payload = {"status": "error", "message": message, "target_path": TARGET, "target_name": TARGET_NAME}
+    print(json.dumps(payload))
+    raise SystemExit(1)
+
+
+def digest_tree(root):
+    digest = hashlib.sha256()
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        rel_base = os.path.relpath(base, root)
+        digest.update(b"D:" + rel_base.encode("utf-8", "surrogateescape") + b"\0")
+        for name in dirs:
+            path = os.path.join(base, name)
+            if os.path.islink(path):
+                raise PromoteError("symlink in tree: " + os.path.relpath(path, root))
+        for name in files:
+            path = os.path.join(base, name)
+            rel = os.path.relpath(path, root)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise PromoteError("non-regular file in tree: " + rel)
+            digest.update(
+                b"F:" + rel.encode("utf-8", "surrogateescape") + b":"
+                + oct(stat.S_IMODE(info.st_mode)).encode() + b"\0"
+            )
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    digest.update(chunk)
+    return digest.hexdigest()
+
+
+def copy_tree(source_fd, destination, relative=""):
+    with os.scandir(source_fd) as scan:
+        entries = sorted(scan, key=lambda item: item.name)
+    for entry in entries:
+        name = entry.name
+        rel = os.path.join(relative, name) if relative else name
+        if name == "__pycache__" or name.lower().endswith((".pyc", ".pyo")):
+            raise PromoteError(f"candidate contains forbidden file: {rel}")
+        try:
+            info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise PromoteError(f"could not inspect candidate file {rel}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise PromoteError(f"candidate contains symlinks: {rel}")
+        destination_path = os.path.join(destination, name)
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child_fd = os.open(name, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=source_fd)
+            except OSError as exc:
+                raise PromoteError(f"could not read candidate directory {rel}: {exc}") from exc
+            try:
+                os.mkdir(destination_path, 0o700)
+                os.chmod(destination_path, 0o755)
+                copy_tree(child_fd, destination_path, rel)
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode):
+            if info.st_size > MAX_FILE_BYTES:
+                raise PromoteError(f"candidate file is too large: {rel}")
+            try:
+                input_fd = os.open(name, os.O_RDONLY | NOFOLLOW | NONBLOCK, dir_fd=source_fd)
+            except OSError as exc:
+                raise PromoteError(f"could not read candidate file {rel}: {exc}") from exc
+            try:
+                opened = os.fstat(input_fd)
+                if not stat.S_ISREG(opened.st_mode):
+                    raise PromoteError(f"candidate contains special files: {rel}")
+                try:
+                    output_fd = os.open(
+                        destination_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW,
+                        0o600,
+                    )
+                except OSError as exc:
+                    raise PromoteError(f"could not copy candidate snapshot: {exc}") from exc
+                try:
+                    while True:
+                        chunk = os.read(input_fd, 65536)
+                        if not chunk:
+                            break
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(output_fd, view)
+                            view = view[written:]
+                    os.fsync(output_fd)
+                finally:
+                    os.close(output_fd)
+            finally:
+                os.close(input_fd)
+            mode = 0o755 if os.path.splitext(name)[1].lower() in {".sh", ".py"} else (
+                stat.S_IMODE(info.st_mode) & 0o755
+            )
+            os.chmod(destination_path, mode)
+        else:
+            raise PromoteError(f"candidate contains special files: {rel}")
+
+
+def frontmatter_name(skill_md):
+    try:
+        with open(skill_md, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        raise PromoteError(f"could not read SKILL.md: {exc}") from exc
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise PromoteError("SKILL.md name does not match target_name: missing frontmatter")
+    end = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            end = index
+            break
+    if end is None:
+        raise PromoteError("SKILL.md name does not match target_name: missing closing frontmatter")
+    meta = {}
+    for line in lines[1:end]:
+        if not line or line[0].isspace():
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "-")) or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if key:
+            meta[key] = value.strip().strip('"').strip("'")
+    return meta.get("name", "")
+
+
+def rename_noreplace(source, destination):
+    libc = None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        libc = None
+    if libc is not None:
+        if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            libc.renameat2.argtypes = [
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            ]
+            libc.renameat2.restype = ctypes.c_int
+            result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+                raise OSError(error, os.strerror(error), destination)
+        elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            libc.renamex_np.restype = ctypes.c_int
+            result = libc.renamex_np(os.fsencode(source), os.fsencode(destination), 4)
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+                raise OSError(error, os.strerror(error), destination)
+    if os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, "target already exists", destination)
+    os.rename(source, destination)
+
+
+def run_validator(stage):
+    try:
+        check = subprocess.run(
+            [sys.executable, VALIDATOR],
+            input=json.dumps({"candidate_path": stage}).encode(),
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PromoteError("validation failed: timed out") from exc
+    raw = (check.stdout or b"").decode("utf-8", "replace")
+    if check.returncode == 0:
+        try:
+            verdict = json.loads(raw)
+        except ValueError:
+            verdict = {}
+        if verdict.get("status") == "success":
+            return
+    try:
+        data = json.loads(raw)
+        failed = data.get("failed_checks") or data.get("message") or "validation failed"
+        if isinstance(failed, list):
+            failed = ", ".join(str(item) for item in failed)
+        message = "validation failed: " + str(failed)
+    except ValueError:
+        detail = raw or (check.stderr or b"").decode("utf-8", "replace")
+        message = "validation failed: " + detail[:500]
+    raise PromoteError(message)
+
+
+stage = None
+lock_fd = None
 try:
-    data = json.loads(raw)
-    failed = data.get("failed_checks") or data.get("message") or "validation failed"
-    if isinstance(failed, list):
-        failed = ", ".join(str(item) for item in failed)
-    print("validation failed: " + str(failed))
-except Exception:
-    print("validation failed: " + raw[:500])')"
-    fail "$MSG" "$TARGET" "$TARGET_NAME"
-fi
+    try:
+        root_flags = os.O_RDONLY | DIRECTORY | NOFOLLOW
+        candidate_fd = os.open(CANDIDATE, root_flags)
+    except OSError as exc:
+        raise PromoteError("candidate skill directory or SKILL.md missing") from exc
+    try:
+        try:
+            info = os.lstat(CANDIDATE)
+        except OSError as exc:
+            raise PromoteError("candidate skill directory or SKILL.md missing") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise PromoteError("candidate skill directory or SKILL.md missing")
+        try:
+            skill_info = os.stat("SKILL.md", dir_fd=candidate_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise PromoteError("candidate skill directory or SKILL.md missing") from exc
+        if stat.S_ISLNK(skill_info.st_mode):
+            raise PromoteError("candidate contains symlinks")
+        if not stat.S_ISREG(skill_info.st_mode):
+            raise PromoteError("candidate skill directory or SKILL.md missing")
 
-AFTER="$(digest_tree "$STAGE")" || fail "could not hash candidate snapshot" "$TARGET" "$TARGET_NAME"
-if [ "$BEFORE" != "$AFTER" ]; then
-    fail "candidate changed during validation" "$TARGET" "$TARGET_NAME"
-fi
+        try:
+            lock_fd = os.open(BASE_DIR, os.O_RDONLY | DIRECTORY)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise PromoteError(f"could not lock skills directory: {exc}") from exc
 
-find "$STAGE" -type f -name '*.sh' -exec chmod 755 {} + || fail "could not set shell script modes" "$TARGET" "$TARGET_NAME"
-find "$STAGE" -type f -name '*.py' -exec chmod 755 {} + || fail "could not set python script modes" "$TARGET" "$TARGET_NAME"
+        if os.path.lexists(TARGET):
+            raise PromoteError("target already exists")
 
-if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
-    fail "target already exists" "$TARGET" "$TARGET_NAME"
-fi
-mv "$STAGE" "$TARGET" || fail "could not install candidate snapshot" "$TARGET" "$TARGET_NAME"
-if [ ! -f "$TARGET/SKILL.md" ] || [ -L "$TARGET" ]; then
-    fail "installed target is incomplete" "$TARGET" "$TARGET_NAME"
-fi
-STAGE=""
+        try:
+            stage = tempfile.mkdtemp(prefix=f".{TARGET_NAME}.stage.", dir=BASE_DIR)
+            os.chmod(stage, 0o700)
+        except OSError as exc:
+            raise PromoteError("could not create staging directory") from exc
+        try:
+            copy_tree(candidate_fd, stage)
+        except PromoteError:
+            raise
+        except Exception as exc:
+            raise PromoteError(f"could not copy candidate snapshot: {exc}") from exc
+        finally:
+            os.close(candidate_fd)
+            candidate_fd = None
+        os.chmod(stage, 0o755)
 
-python3 - "$TARGET" "$TARGET_NAME" <<'PY'
-import json, sys
-print(json.dumps({"status": "success", "target_path": sys.argv[1], "target_name": sys.argv[2]}))
+        before = digest_tree(stage)
+        run_validator(stage)
+        after = digest_tree(stage)
+        if before != after:
+            raise PromoteError("candidate changed during validation")
+
+        name = frontmatter_name(os.path.join(stage, "SKILL.md"))
+        if name != TARGET_NAME:
+            raise PromoteError("SKILL.md name does not match target_name")
+
+        if os.path.lexists(TARGET):
+            raise PromoteError("target already exists")
+        try:
+            rename_noreplace(stage, TARGET)
+        except OSError as exc:
+            if os.path.lexists(TARGET) or exc.errno in {errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR}:
+                raise PromoteError("target already exists") from exc
+            raise PromoteError(f"could not install candidate snapshot: {exc}") from exc
+        stage = None
+        try:
+            target_info = os.lstat(TARGET)
+            skill_md = os.path.join(TARGET, "SKILL.md")
+            md_info = os.lstat(skill_md)
+        except OSError as exc:
+            raise PromoteError("installed target is incomplete") from exc
+        if (
+            not stat.S_ISDIR(target_info.st_mode)
+            or stat.S_ISLNK(target_info.st_mode)
+            or not stat.S_ISREG(md_info.st_mode)
+            or stat.S_ISLNK(md_info.st_mode)
+        ):
+            raise PromoteError("installed target is incomplete")
+    finally:
+        if candidate_fd is not None:
+            try:
+                os.close(candidate_fd)
+            except OSError:
+                pass
+    print(json.dumps({"status": "success", "target_path": TARGET, "target_name": TARGET_NAME}))
+except PromoteError as exc:
+    fail_json(str(exc))
+except Exception as exc:
+    fail_json(str(exc))
+finally:
+    if stage is not None:
+        shutil.rmtree(stage, ignore_errors=True)
+    if lock_fd is not None:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 PY

@@ -9,7 +9,6 @@ import os
 import secrets
 import stat
 import sys
-import tempfile
 from pathlib import Path
 
 try:
@@ -55,104 +54,191 @@ def protected_roots():
     roots.append(SKILLS_ROOT)
     for raw in split_env("NORA_SKILLS_DIR"):
         roots.append(Path(raw))
-    resolved = []
+    protected = []
     for root in roots:
-        real = root.resolve(strict=False)
-        if real not in resolved:
-            resolved.append(real)
-    return resolved
+        try:
+            lexical = Path(os.path.normpath(os.path.abspath(str(root))))
+        except Exception:
+            continue
+        for variant in (lexical, lexical.resolve(strict=False)):
+            if variant not in protected:
+                protected.append(variant)
+    return protected
+
+
+def _has_symlink(path, anchor):
+    path = Path(path)
+    anchor = Path(anchor)
+    if not (path == anchor or anchor in path.parents):
+        return True
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        if current == anchor or current.parent == current:
+            break
+        current = current.parent
+    return False
+
+
+def _has_root_symlink(path):
+    path = Path(path)
+    current = Path("/")
+    for index, part in enumerate(path.parts[1:], start=1):
+        current = current / part
+        if os.path.islink(current):
+            if index == 1:
+                continue
+            return True
+    return False
 
 
 def trusted_roots():
-    roots = []
+    records = []
+    seen = set()
+
+    def add(raw, anchor=None):
+        if not raw:
+            return
+        try:
+            root = Path(os.path.normpath(os.path.abspath(str(raw))))
+            anchor_path = Path(os.path.normpath(os.path.abspath(str(anchor or raw))))
+        except Exception:
+            return
+        if root == Path("/") or anchor_path == Path("/"):
+            return
+        if not (root == anchor_path or anchor_path in root.parents):
+            return
+        if _has_root_symlink(root) or _has_symlink(root, anchor_path):
+            return
+        key = (str(root), str(anchor_path))
+        if key in seen:
+            return
+        seen.add(key)
+        records.append((root, anchor_path))
+
     for var in (
         "NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR",
         "NORA_CAPTURE_DIR", "NORA_OUTBOX_DIR", "PICOCLAW_OUTBOX",
     ):
-        roots.extend(split_env(var))
+        for raw in split_env(var):
+            add(raw)
     for state in split_env("NORA_STATE_DIR"):
-        roots.extend([
-            os.path.join(state, "media"),
-            os.path.join(state, "capture"),
-            os.path.join(state, "outbox"),
-        ])
-    roots.append("/tmp/nora")
-    roots.append(os.path.join(tempfile.gettempdir(), "nora"))
-    resolved = []
-    for root in roots:
-        real = Path(root).resolve(strict=False)
-        if str(real) not in resolved:
-            resolved.append(str(real))
-    return resolved
+        for sub in ("media", "capture", "outbox"):
+            add(os.path.join(state, sub), anchor=state)
+    add("/tmp/nora")
+    return records
 
 
 def overwritable_files():
     return {
-        Path("/tmp/nora/vision_sync.jpg").resolve(strict=False),
-        Path(tempfile.gettempdir()).resolve(strict=False) / "nora" / "vision_sync.jpg",
+        Path(os.path.normpath("/tmp/nora/vision_sync.jpg")),
     }
 
 
-def reject_symlinks(candidate, root):
-    current = candidate
-    seen = set()
-    while str(current) not in seen:
-        seen.add(str(current))
+def _real_directory(path):
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    if not os.path.islink(path):
+        return True
+    allowed = {Path("/tmp"), Path("/private/tmp")}
+    if path not in allowed:
+        return False
+    return os.path.realpath(path) in {str(item) for item in allowed}
+
+
+def prepare_parent(parent, anchor):
+    parent = Path(parent)
+    anchor = Path(anchor)
+    if not (parent == anchor or anchor in parent.parents):
+        raise ValueError("output_path parent is outside the allowed capture directories")
+    start = anchor
+    missing = []
+    while not os.path.lexists(start) and start.parent != start:
+        missing.append(start)
+        start = start.parent
+    if not _real_directory(start):
+        raise ValueError("output_path parent must be a real directory")
+    directories = list(reversed(missing))
+    if anchor not in directories:
+        directories.append(anchor)
+    if parent != anchor:
+        current = anchor
+        for part in parent.relative_to(anchor).parts:
+            current = current / part
+            directories.append(current)
+    for directory in directories:
+        if os.path.lexists(directory):
+            info = os.lstat(directory)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("output_path parent must be a real directory")
+            continue
+        if not _real_directory(directory.parent):
+            raise ValueError("output_path parent must be a real directory")
         try:
-            info = os.lstat(current)
-        except OSError:
-            info = None
-        if info is not None and stat.S_ISLNK(info.st_mode):
-            target = current.resolve(strict=False)
-            allowed_ancestor = root is None or target == root or target in root.parents
-            if not allowed_ancestor:
-                raise ValueError(f"output_path must not contain symlinks: {current}")
-        if current.parent == current:
-            break
-        current = current.parent
+            os.mkdir(directory, 0o700)
+            os.chmod(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("output_path parent must be a real directory")
 
 
 def validate_output(raw):
     if not isinstance(raw, str) or not raw or "\x00" in raw or "\n" in raw or "\r" in raw:
         raise ValueError("output_path is required")
-    candidate = Path(raw)
-    if not candidate.is_absolute() or ".." in candidate.parts:
+    candidate_raw = Path(raw)
+    if not candidate_raw.is_absolute() or ".." in candidate_raw.parts:
         raise ValueError("output_path must be an absolute path without '..'")
-    if os.path.islink(candidate):
-        raise ValueError("output_path must not be a symlink")
-    resolved = candidate.resolve(strict=False)
+    candidate = Path(os.path.normpath(raw))
+    if candidate == Path("/"):
+        raise ValueError("output_path must be a file path")
+    if os.path.islink(candidate) or _has_root_symlink(candidate):
+        raise ValueError("output_path must not contain symlinks")
+    resolved_candidate = candidate.resolve(strict=False)
     for forbidden in protected_roots():
-        if resolved == forbidden or forbidden in resolved.parents:
+        if candidate == forbidden or forbidden in candidate.parents:
             raise ValueError("output_path must not be inside workspace or skills directories")
-    if resolved.name in PROTECTED_NAMES or resolved.suffix.lower() in PROTECTED_SUFFIXES:
-        raise ValueError("output_path must not overwrite a protected config or data file")
-    legacy = {Path(os.path.realpath(path)) for path in LEGACY_OUTPUTS}
-    legacy_match = resolved in legacy
-    matched_root = resolved.parent if legacy_match else None
-    if not legacy_match:
-        for root in trusted_roots():
-            root_path = Path(root)
-            if resolved == root_path or root_path in resolved.parents:
-                matched_root = root_path
-                break
-        if matched_root is None:
-            raise ValueError("output_path is outside the allowed capture directories")
-    reject_symlinks(candidate, matched_root)
-    if os.path.lexists(resolved):
-        info = os.lstat(resolved)
+        if resolved_candidate == forbidden or forbidden in resolved_candidate.parents:
+            raise ValueError("output_path must not be inside workspace or skills directories")
+    for check in (candidate, resolved_candidate):
+        if check.name in PROTECTED_NAMES or check.suffix.lower() in PROTECTED_SUFFIXES:
+            raise ValueError("output_path must not overwrite a protected config or data file")
+    legacy = {Path(os.path.normpath(path)) for path in LEGACY_OUTPUTS}
+    if candidate in legacy:
+        if not _real_directory(candidate.parent):
+            raise ValueError("output_path parent must be a real directory")
+        if os.path.lexists(candidate):
+            info = os.lstat(candidate)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise ValueError("output_path must be a regular file path")
+        return candidate
+    matched = None
+    for root, anchor in trusted_roots():
+        if root in candidate.parents:
+            matched = (root, anchor)
+            break
+    if matched is None:
+        raise ValueError("output_path is outside the allowed capture directories")
+    root, anchor = matched
+    if _has_symlink(candidate, anchor):
+        raise ValueError("output_path must not contain symlinks")
+    if os.path.lexists(candidate):
+        info = os.lstat(candidate)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ValueError("output_path must be a regular file path")
-        if not legacy_match and resolved not in overwritable_files():
+        if candidate not in overwritable_files():
             raise ValueError("output_path must not overwrite an existing file")
-    parent = resolved.parent
-    if legacy_match:
-        if parent.is_symlink() or not parent.is_dir():
-            raise ValueError("output_path parent must be a real directory")
-    else:
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if parent.is_symlink() or not parent.is_dir():
-            raise ValueError("output_path parent must be a real directory")
-    return resolved
+    prepare_parent(candidate.parent, anchor)
+    if os.path.islink(candidate):
+        raise ValueError("output_path must not be a symlink")
+    if _has_symlink(candidate.parent, anchor):
+        raise ValueError("output_path must not contain symlinks")
+    if not candidate.parent.is_dir():
+        raise ValueError("output_path parent must be a real directory")
+    return candidate
 
 
 def main():

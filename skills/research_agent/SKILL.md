@@ -113,10 +113,13 @@ records and human feedback
   negative findings remain available through `findings` and the dashboard;
   they are not a generic farmer notification.
 - `record_decision`: store `accepted`, `rejected`, `deferred` or `corrected`
-  for a finding, with the chosen `option_id`. `watch=true` on an acceptance
-  arms a watch. An adapter that delivered a finding elsewhere echoes the answer
-  back through `engine.record_external_decision(subject, analysis, ...)`, so
-  feedback collected over Telegram or a dashboard still counts.
+  for a finding, with the chosen `option_id`. A finding that is closed,
+  refuted, retired or superseded refuses a decision before anything is written,
+  and an option must be one the finding actually offered; the CLI reports both
+  as structured JSON errors. `watch=true` on an acceptance arms a watch. An
+  adapter that delivered a finding elsewhere echoes the answer back through
+  `engine.record_external_decision(subject, analysis, ...)`, so feedback
+  collected over Telegram or a dashboard still counts.
 - `arm_watch` / `watches`: manage confirmed future actions.
 - `study`: the current answer of every standing study (period comparisons,
   explained differences, record checks), one row per question. This is what a
@@ -219,6 +222,8 @@ incomplete final aggregate.
 If the measurement has to be started for this, accepting
 `run_measurement_task` writes a task for the confirmation question to
 `task_drafts_dir` with `status: template`. A person sets it to `pending`.
+Claim text and the journal path are escaped into YAML scalars, so newlines in
+evidence cannot inject task fields.
 
 ## Drafting a model as a candidate skill
 
@@ -289,15 +294,19 @@ thresholds and the conditions worth testing.
   value `anomaly_z` (3) prediction-interval deviations from their mean.
 - `explain_difference` compares how often an outcome occurred on two sides over
   matched windows (`shift_years: -1` on a side selects the same span of the
-  previous year). Every calendar day of the compared window counts in coverage:
-  a day with no outcome row is a missing day, and a side below
-  `min_coverage` (default 0.8) yields `insufficient_data` rather than looking
-  complete. It first checks each side's record: a side with incomplete days
-  makes the gap a likely artefact. `known_events` sources name things one side
-  includes and the other does not; any inside the window are stated next. A
-  side may carry an independent `reference_outcome`: the engine compares it
-  day by day with the observed side, reports the share/count difference and
-  missed/extra days in `metrics.references`, and reports
+  previous year). Every calendar day from each side's declared window start
+  counts in coverage, including leading days absent from the record, so a day
+  with no outcome row is a missing day and a side below `min_coverage`
+  (default 0.8) yields `insufficient_data` rather than looking complete.
+  Early in a month, month-based windows (`current_month`, `previous_month`,
+  `same_period_previous_year`) all resolve to the same last complete month, so
+  they stay distinct and equal in length. It first checks each side's record:
+  a side with incomplete days makes the gap a likely artefact. `known_events`
+  sources name things one side includes and the other does not; any inside the
+  window are stated next. A side may carry an independent `reference_outcome`:
+  the engine compares it day by day with the observed side, computes shares
+  over the matched days, reports the count difference and missed/extra/
+  unmatched days in `metrics.references`, and reports
   `cause: "recomputation_mismatch"` when they disagree. Then each declared
   condition is tested. If the second side carries `counterfactuals[<condition>]`,
   a source of that side recomputed with the first side's condition, the share
@@ -367,8 +376,10 @@ are trusted operator configuration: `task_drafts_dir` is confined to the
 state/drafts roots, and callers must not let untrusted chat or field input set
 them.
 
-Pair discovery is budgeted with `max_new_pairs` (default two per cycle). A pack
-normally exposes a database without declaring variables:
+Pair discovery is budgeted with `max_new_pairs` (default two per cycle) and
+`max_pair_checks` eligible new evaluations; pairs already known by fingerprint
+are skipped before that count. A pack normally exposes a database without
+declaring variables:
 
 ```python
 "catalog_sources": lambda context: [{
@@ -447,7 +458,11 @@ PACK = {
 
 SQLite files named by catalogue sources, pack series or calibration sources
 are fingerprinted automatically alongside journals, pack code and this skill's
-code (including `run.py`), so appending rows wakes the next cycle.
+code (including `run.py`), so appending rows wakes the next cycle. A
+schema-catalogue cache lives in a private file under the caller's `state_dir`
+(or an explicitly configured cache root), created exclusively with mode 0600
+and read without following symlinks; without such a root no cache is written.
+Symlinked pack directories, child directories and `pack.py` files are skipped.
 
 `analyses` values are callables taking one context dict and returning a finding.
 `questions` returns the questions the domain always cares about. A pack that
@@ -468,13 +483,14 @@ do costs nothing:
   the feedback count). If that fingerprint is unchanged, it returns
   `status: skipped` having written nothing at all;
 - discovery scanners stop at the scan deadline and at a bounded pair-check
-  budget, skip questions already known by fingerprint and never rewrite
-  closed rows;
+  budget, skip questions already known by fingerprint without spending that
+  budget so known pairs cannot starve new ones, and never rewrite closed rows;
 - `reportable` filters open, non-autonomous findings before applying `limit`,
   so older reportable items are not hidden by newer answered ones;
-- an analysis policy counts distinct findings, not joined decision rows, so
-  repeated decisions on one finding neither inflate attempts nor demote an
-  analysis that produced an accepted material finding;
+- an analysis policy counts distinct findings, not joined decision rows,
+  excludes refuted and retired findings from material credit, includes echoed
+  adapter declines, and reduces the bonus proportionally when people keep
+  declining a share of what an analysis raises;
 - `idle_recheck_seconds` (default six hours) still forces an occasional run,
   because some conclusions depend on elapsed time — a source that stopped
   reporting looks healthier the less often you look;
@@ -513,5 +529,7 @@ cloud instructions.
 - The engine sends no messages and performs no domain action.
 - A refusal is an answer: it closes the question, it does not reschedule it.
 - A watch executes only what a human already confirmed, and expires.
+- Non-finite numeric parameters (NaN/Infinity) never become budgets,
+  deadlines, thresholds or tolerances; they fall back to finite defaults.
 - Findings are appended to the nano-os-agent evidence journal so they are
   auditable through the same route as executor experiments.

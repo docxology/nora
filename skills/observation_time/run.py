@@ -190,8 +190,8 @@ def _zone(timezone):
     try:
         import zoneinfo
         return zoneinfo.ZoneInfo(str(timezone))
-    except Exception:
-        return None
+    except Exception as exc:
+        raise ValueError(f"unknown timezone: {timezone}") from exc
 
 
 def reference_moment(now=None, timezone=None):

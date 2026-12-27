@@ -73,6 +73,20 @@ inference.
   - The only mode that returns synthetic detections; enhanced/standard modes
     never substitute synthetic fixtures for a missing image or failed OpenCV call
 
+### Input validation
+- Input must be a valid JSON object; malformed JSON and non-object JSON are
+  rejected with `status: "error"` and a nonzero exit code.
+- `mode` must be `enhanced`, `standard`, or `test`; unknown modes fail instead
+  of silently falling back to `standard`.
+- `width`/`height` must be positive ASCII integers and `threshold` must be a
+  finite number.
+- `image_path` must be an absolute ASCII path confined to configured media
+  roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`, `NORA_MEDIA_DIR`,
+  `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`, `/tmp/nora`,
+  `/tmp/observations`, and the legacy capture files); traversal, symlink
+  escapes, and option-like values are rejected. `enhanced`/`standard` require
+  an existing regular image file.
+
 ## Implementation Details
 
 ### Detection Algorithm

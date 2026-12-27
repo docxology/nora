@@ -6,30 +6,193 @@ Provides enhanced, standard, and test modes for flexible object detection
 """
 import sys
 import json
+import math
 import os
+import re
+import stat
 import time
 
-def main():
+LEGACY_MEDIA_FILES = (
+    "/tmp/capture.jpg",
+    "/tmp/test_photo.jpg",
+    "/tmp/test_capture.jpg",
+    "/tmp/sync_frame.jpg",
+    "/tmp/frame.jpg",
+    "/tmp/vision_sync.jpg",
+)
+LEGACY_MEDIA_DIRS = ("/tmp/observations",)
+SYSTEM_ALIASES = set()
+for _alias, _target in (("/tmp", "/private/tmp"), ("/var", "/private/var")):
     try:
-        # Parse parameters with sensible defaults
-        params = {}
+        if (
+            os.path.islink(_alias)
+            and os.path.isdir(_target)
+            and not os.path.islink(_target)
+            and os.path.realpath(_alias) == _target
+            and os.readlink(_alias) in (_target, _target.lstrip("/"))
+        ):
+            SYSTEM_ALIASES.add(_alias)
+    except OSError:
+        pass
+
+
+def has_symlink_component(path):
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        if current in SYSTEM_ALIASES:
+            continue
         try:
-            params = json.load(sys.stdin)
-            if not isinstance(params, dict):
-                params = {}
-        except:
-            pass  # Use defaults if no JSON input
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
+def sanitize_root(candidate):
+    if not isinstance(candidate, str) or not candidate or any(ch in candidate for ch in ("\x00", "\n", "\r")):
+        return None
+    if not os.path.isabs(candidate) or ".." in candidate.split("/"):
+        return None
+    norm = os.path.normpath(candidate)
+    if norm == "/" or has_symlink_component(norm):
+        return None
+    try:
+        if os.path.lexists(norm) and not os.path.isdir(norm):
+            return None
+        return os.path.realpath(norm)
+    except OSError:
+        return None
+
+
+def split_env(name):
+    value = os.environ.get(name, "")
+    return [part.strip() for part in value.replace(",", os.pathsep).split(os.pathsep) if part.strip()]
+
+
+def resolve_roots(values):
+    resolved = []
+    for value in values:
+        real = sanitize_root(value)
+        if real and real not in resolved:
+            resolved.append(real)
+    return resolved
+
+
+def media_roots():
+    values = []
+    for env_name in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
+        values.extend(split_env(env_name))
+    state_dir = os.environ.get("NORA_STATE_DIR", "").strip()
+    if state_dir:
+        values.append(os.path.join(state_dir, "media"))
+    values.append("/tmp/nora")
+    values.extend(LEGACY_MEDIA_DIRS)
+    return resolve_roots(values)
+
+
+def safe_ascii_path(path):
+    if not isinstance(path, str) or not path or not path.isascii():
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return False
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        return False
+    return not os.path.basename(path).startswith("-")
+
+
+def confined_path(path, allowed, legacy_files=()):
+    if not safe_ascii_path(path) or path.endswith("/"):
+        return None
+    normalized = os.path.normpath(path)
+    if os.path.basename(normalized) in ("", ".", ".."):
+        return None
+    if has_symlink_component(normalized):
+        return None
+    try:
+        real = os.path.realpath(normalized)
+    except OSError:
+        return None
+    legacy = {os.path.normpath(item) for item in legacy_files}
+    if normalized in legacy:
+        if os.path.islink(normalized):
+            return None
+        try:
+            if os.path.isdir(normalized):
+                return None
+        except OSError:
+            return None
+        return normalized
+    for root in allowed:
+        try:
+            if os.path.commonpath([real, root]) == root and real != root:
+                return real
+        except ValueError:
+            continue
+    return None
+
+
+def parse_positive_ascii_int(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        number = int(value)
+    else:
+        raise ValueError(f"{name} must be a positive ASCII integer")
+    if number <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return number
+
+
+def parse_finite_number(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    if isinstance(value, str):
+        if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+            raise ValueError(f"{name} must be a finite ASCII number")
+        number = float(value)
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError(f"{name} must be a finite number")
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def main():
+    params = {}
+    try:
+        raw = sys.stdin.read()
+        try:
+            params = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"invalid JSON input: {exc}")
+        if not isinstance(params, dict):
+            raise ValueError("input must be a JSON object")
 
         mode = params.get("mode", "standard")  # enhanced, standard, test
-        threshold = float(params.get("threshold", 0.5))
-        width = int(params.get("width", 320))
-        height = int(params.get("height", 240))
+        if not isinstance(mode, str) or mode not in ["enhanced", "standard", "test"]:
+            raise ValueError("mode must be one of: enhanced, standard, test")
+
+        threshold = parse_finite_number(params.get("threshold", 0.5), "threshold")
+        width = parse_positive_ascii_int(params.get("width", 320), "width")
+        height = parse_positive_ascii_int(params.get("height", 240), "height")
         image_path = params.get("image_path", "/tmp/capture.jpg")
-        
-        # Validate mode
-        if mode not in ["enhanced", "standard", "test"]:
-            mode = "standard"  # fallback to safe default
-        
+        if not safe_ascii_path(image_path):
+            raise ValueError("image_path must be an absolute ASCII path without '..'")
+        image_real = confined_path(image_path, media_roots(), LEGACY_MEDIA_FILES)
+        if image_real is None:
+            raise ValueError("image_path is outside allowed media roots")
+        if mode != "test" and not os.path.isfile(image_real):
+            raise ValueError(f"image not found: {image_path}")
+
         # Route to appropriate detection method
         if mode == "enhanced":
             result = enhanced_detection(image_path, threshold, width, height)
@@ -64,7 +227,7 @@ def main():
         print(json.dumps({
             "status": "error",
             "message": str(e),
-            "mode": params.get("mode", "unknown"),
+            "mode": params.get("mode", "unknown") if isinstance(params, dict) else "unknown",
         }))
         sys.exit(1)
 

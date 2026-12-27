@@ -748,7 +748,10 @@ class DecisionAndWatchTest(ResearchTestCase):
         connection = self.connection()
         finding = self.open_finding(connection)
         for _ in range(2):
-            ENGINE.record_decision(connection, finding["id"], "rejected")
+            ENGINE.record_external_decision(
+                connection, finding["subject"], finding["analysis"], "rejected",
+                note="not now", source="adapter",
+            )
         alerts = self.write_journal("alerts.jsonl", [
             {"timestamp": (self.now - dt.timedelta(days=day)).isoformat()}
             for day in (30, 25, 20, 15, 10)
@@ -846,6 +849,35 @@ class DecisionAndWatchTest(ResearchTestCase):
         )
         self.assertIsNone(ENGINE.record_decision(connection, 999999, "rejected"))
 
+    def test_closed_refuted_and_superseded_findings_are_refused_before_writes(self):
+        connection = self.connection()
+        finding = self.open_finding(connection)
+        for status in ("closed", "refuted", "superseded", "retired", "accepted", "declined"):
+            ENGINE.mark_finding(connection, finding["id"], status)
+            before = connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+            with self.assertRaises(ValueError):
+                ENGINE.record_decision(
+                    connection, finding["id"], "rejected", option_id="check_source",
+                )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], before,
+            )
+            self.assertEqual(ENGINE.finding_by_id(connection, finding["id"])["status"], status)
+        # A finding already answered by the API cannot be answered again.
+        fresh = ENGINE.store_finding(connection, {
+            "subject": "bench", "analysis": "probe", "scope": "deferred-then-accepted",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "options": [{"id": "check_source"}], "headline": {"fresh": 1},
+        })
+        ENGINE.record_decision(connection, fresh["id"], "deferred")
+        self.assertEqual(ENGINE.finding_by_id(connection, fresh["id"])["status"], "deferred")
+        stored = ENGINE.record_decision(
+            connection, fresh["id"], "accepted", option_id="check_source",
+        )
+        self.assertEqual(stored["status"], "accepted")
+        with self.assertRaises(ValueError):
+            ENGINE.record_decision(connection, fresh["id"], "rejected")
+
 
 class DecisionModeValidationTest(ResearchTestCase):
     def open_finding(self, connection):
@@ -893,6 +925,38 @@ class DecisionModeValidationTest(ResearchTestCase):
         )
         self.assertEqual(
             ENGINE.finding_by_id(connection, finding["id"])["status"], "open",
+        )
+        self.assertEqual(ENGINE.armed_watches(connection), [])
+        connection.close()
+
+    def test_record_decision_mode_reports_a_closed_finding_as_json_error(self):
+        finding = self.open_finding(self.connection())
+        connection = self.connection()
+        ENGINE.mark_finding(connection, finding["id"], "refuted")
+        connection.close()
+        payload = {
+            "mode": "record_decision",
+            "state_dir": str(self.root / "state"),
+            "finding_id": finding["id"],
+            "decision": "accepted",
+            "option_id": "check_source",
+            "watch": True,
+        }
+        proc = subprocess.run(
+            [str(SKILL / "run.sh")],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", "replace"))
+        result = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("refuted", result["error"])
+        connection = self.connection()
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            ENGINE.finding_by_id(connection, finding["id"])["status"], "refuted",
         )
         self.assertEqual(ENGINE.armed_watches(connection), [])
         connection.close()
@@ -1360,6 +1424,58 @@ class DiscoveryTest(ResearchTestCase):
         self.assertEqual(raised, [])
         self.assertEqual(connection.total_changes, before)
 
+    def test_known_pairs_do_not_starve_new_pairs_beyond_the_check_budget(self):
+        connection = self.connection()
+        response = {
+            "name": "c", "role": "response", "subject": "field",
+            "source": {"kind": "inline", "records": []}, "key": "z",
+            "label": "response c",
+        }
+        known_drivers = [
+            {"name": f"d{index}", "role": "driver", "subject": "weather",
+             "source": {"kind": "inline", "records": []}, "key": f"k{index}",
+             "label": f"driver {index}"}
+            for index in range(5)
+        ]
+        first = ANALYSES.scan_series_pairs(
+            connection,
+            self.context(series=known_drivers + [response], max_new_pairs=10),
+        )
+        self.assertEqual(len(first), 5)
+        new_driver = {
+            "name": "d5", "role": "driver", "subject": "weather",
+            "source": {"kind": "inline", "records": []}, "key": "k5",
+            "label": "driver 5",
+        }
+        second = ANALYSES.scan_series_pairs(
+            connection,
+            self.context(
+                series=known_drivers + [new_driver, response],
+                max_new_pairs=1, max_pair_checks=1,
+            ),
+        )
+        self.assertEqual(len(second), 1)
+        self.assertTrue(second[0]["origin"].startswith("pair:d5->"))
+
+    def test_non_finite_pair_scanner_budget_and_deadline_do_not_bypass(self):
+        connection = self.connection()
+        context = self.context(series=self.catalogue(), max_new_pairs=5)
+        before = connection.total_changes
+        for deadline in (float("nan"), float("inf")):
+            self.assertEqual(
+                ANALYSES.scan_series_pairs(
+                    connection, context, {"deadline_monotonic": deadline},
+                ),
+                [],
+            )
+        malformed = self.context(
+            series=self.catalogue(), max_new_pairs=float("nan"),
+            max_pair_checks=float("inf"),
+        )
+        raised = ANALYSES.scan_series_pairs(connection, malformed)
+        self.assertEqual(len(raised), 2)
+        self.assertEqual(connection.total_changes, before + 2)
+
 
 class SchemaDiscoveryTest(ResearchTestCase):
     """Unseen board schemas become candidate series without a domain list."""
@@ -1426,16 +1542,58 @@ class SchemaDiscoveryTest(ResearchTestCase):
 
     def test_unchanged_schema_catalogue_is_reused_from_tmpfs(self):
         path = self.database()
+        cache = self.root / "catalog-cache.json"
         source = {
             "kind": "sqlite_catalog", "path": str(path), "max_series": 32,
-            "cache_path": str(self.root / "catalog-cache.json"),
+            "cache_path": str(cache),
         }
         first = ANALYSES.discover_sqlite_series(source)
+        self.assertTrue(cache.is_file())
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
         with mock.patch.object(
             ANALYSES, "_sqlite_sample", side_effect=AssertionError("cache was not reused"),
         ):
             second = ANALYSES.discover_sqlite_series(source)
         self.assertEqual(second, first)
+
+    def test_catalogue_cache_defaults_to_state_dir_and_refuses_symlinks(self):
+        path = self.database()
+        state = self.root / "state"
+        context = {
+            "state_dir": str(state),
+            "journal_dirs": [],
+            "catalog_sources": [{
+                "kind": "sqlite_catalog", "path": str(path), "max_series": 16,
+            }],
+        }
+        first = ANALYSES.catalog_series(context, {})
+        self.assertTrue(first)
+        cache_dir = state / "catalog-cache"
+        cached_files = list(cache_dir.glob("*.json"))
+        self.assertEqual(len(cached_files), 1)
+        cache = cached_files[0]
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        payload = json.loads(cache.read_text(encoding="utf-8"))
+        payload["series"] = [{"name": "poisoned", "role": "both", "subject": "x",
+                              "source": {"kind": "inline", "records": []},
+                              "key": "x", "label": "poisoned"}]
+        victim = self.root / "victim.json"
+        victim.write_text(json.dumps(payload), encoding="utf-8")
+        cache.unlink()
+        cache.symlink_to(victim)
+        second = ANALYSES.catalog_series(context, {})
+        self.assertTrue(second)
+        self.assertNotIn("poisoned", [item["name"] for item in second])
+        self.assertEqual(json.loads(victim.read_text(encoding="utf-8")), payload)
+        # Without a caller state directory or explicit cache root, no cache
+        # file is read or written into shared /tmp.
+        with mock.patch.object(ANALYSES, "_read_catalog_cache") as read, \
+                mock.patch.object(ANALYSES, "_write_catalog_cache") as write:
+            ANALYSES.discover_sqlite_series({
+                "kind": "sqlite_catalog", "path": str(path), "max_series": 8,
+            })
+        read.assert_not_called()
+        write.assert_not_called()
 
     def test_clock_window_is_selected_from_data_not_named_in_advance(self):
         random.seed(19)
@@ -1567,6 +1725,19 @@ class MeasurementDraftTest(ResearchTestCase):
                 {"id": 1, "analysis": "x", "claim": "c"},
                 {"skill": "rm -rf /; echo"},
             )
+
+    def test_claim_and_journal_path_newlines_cannot_inject_yaml_lines(self):
+        content = ENGINE.measurement_task_yaml(
+            {"id": 3, "analysis": "x",
+             "claim": "safe claim\n  malformed: injected"},
+            {"skill": "research_agent",
+             "journal_path": "/tmp/study.jsonl\n  run_now: true"},
+        )
+        lines = [line.strip() for line in content.splitlines()]
+        self.assertFalse(any(line.startswith("malformed:") for line in lines))
+        self.assertFalse(any(line.startswith("run_now:") for line in lines))
+        self.assertIn("  # Question: safe claim malformed: injected", content)
+        self.assertIn('journal_path: "/tmp/study.jsonl   run_now: true"', content)
 
     def test_repeat_bounds_are_clamped(self):
         content = ENGINE.measurement_task_yaml(
@@ -2053,9 +2224,70 @@ class PolicyTest(ResearchTestCase):
             "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
             "headline": {"n": 1},
         })
-        for _ in range(6):
-            ENGINE.record_decision(connection, finding["id"], "accepted")
+        ENGINE.record_decision(connection, finding["id"], "accepted")
+        # Legacy/adapter rows may still carry a duplicate decision for the
+        # same finding; policy counts distinct findings, never joined rows.
+        now = ENGINE.iso_now()
+        for index in range(5):
+            connection.execute(
+                "INSERT INTO decisions(finding_id, subject, analysis, decision,"
+                " option_id, note, source, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (finding["id"], "bench", "level_shift", "rejected", None,
+                 f"legacy-{index}", "legacy", now),
+            )
+        connection.commit()
         self.assertEqual(ENGINE.refresh_policy(connection), {})
+
+    def test_refuted_and_retired_material_findings_do_not_earn_credit(self):
+        connection = self.connection()
+        kept = 0
+        for index in range(8):
+            record = ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "level_shift", "scope": f"terminal-{index}",
+                "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index},
+            })
+            if index < 6:
+                ENGINE.mark_finding(
+                    connection, record["id"], "refuted" if index < 3 else "retired",
+                )
+            else:
+                kept += 1
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["level_shift"]["findings"], 8)
+        self.assertEqual(policy["level_shift"]["material"], kept)
+        self.assertLess(policy["level_shift"]["delta"], ENGINE.POLICY_MAX_BONUS)
+
+    def test_partial_declines_reduce_the_policy_instead_of_being_ignored(self):
+        connection = self.connection()
+        for index in range(8):
+            record = ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "ceiling_saturation",
+                "scope": f"partial-{index}", "claim": "c", "method": "m",
+                "verdict": ENGINE.VERDICT_MATERIAL, "headline": {"n": index},
+            })
+            if index < 6:
+                ENGINE.record_decision(connection, record["id"], "rejected")
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["ceiling_saturation"]["declined"], 6)
+        self.assertLess(policy["ceiling_saturation"]["delta"], 0)
+
+    def test_external_adapter_declines_are_included_in_policy(self):
+        connection = self.connection()
+        for index in range(8):
+            ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "data_gap", "scope": f"external-{index}",
+                "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index},
+            })
+        for _ in range(6):
+            ENGINE.record_external_decision(
+                connection, "bench", "data_gap", "rejected", source="adapter",
+            )
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["data_gap"]["external_declined"], 6)
+        self.assertEqual(policy["data_gap"]["declined"], 6)
+        self.assertLess(policy["data_gap"]["delta"], 0)
 
     def test_declines_on_non_material_findings_do_not_demote_material_work(self):
         connection = self.connection()
@@ -2071,8 +2303,16 @@ class PolicyTest(ResearchTestCase):
             "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_NOT_MATERIAL,
             "headline": {"non": 1},
         })
-        for _ in range(5):
-            ENGINE.record_decision(connection, non_material["id"], "rejected")
+        ENGINE.record_decision(connection, non_material["id"], "rejected")
+        now = ENGINE.iso_now()
+        for index in range(4):
+            connection.execute(
+                "INSERT INTO decisions(finding_id, subject, analysis, decision,"
+                " option_id, note, source, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (non_material["id"], "bench", "level_shift", "rejected", None,
+                 f"legacy-{index}", "legacy", now),
+            )
+        connection.commit()
         policy = ENGINE.refresh_policy(connection)
         self.assertEqual(policy["level_shift"]["findings"], 6)
         self.assertEqual(policy["level_shift"]["material"], 5)
@@ -2121,6 +2361,30 @@ class QuietBoardTest(ResearchTestCase):
             self.assertEqual(result["status"], "skipped")
             self.assertFalse(result["wrote"])
         self.assertEqual(self.footprint(), before)
+
+    def test_budget_and_idle_recheck_reject_non_finite_values(self):
+        for value in (float("nan"), float("inf"), float("-inf"), "nan", "Infinity"):
+            budget = RUN.budget_from({
+                "max_questions": value, "max_seconds": value,
+                "max_scan_seconds": value, "max_files": value,
+                "max_lines": value, "min_interval_seconds": value,
+            })
+            self.assertEqual(budget, ENGINE.DEFAULT_BUDGET)
+        self.assertEqual(
+            RUN.budget_from({"max_questions": "2", "max_seconds": "nan"}),
+            {**ENGINE.DEFAULT_BUDGET, "max_questions": 2},
+        )
+        connection = self.connection()
+        ENGINE.meta_set(connection, "evidence_signature", "same")
+        ENGINE.meta_set(connection, "last_cycle_at", ENGINE.iso_now())
+        for value in (float("nan"), float("inf"), float("-inf")):
+            needed, _ = ENGINE.cycle_needed(
+                connection, "same", idle_recheck_seconds=value,
+            )
+            self.assertFalse(needed)
+        self.assertTrue(ENGINE.cycle_needed(
+            connection, "same", idle_recheck_seconds=0,
+        )[0])
 
     def test_new_evidence_wakes_it_up(self):
         self.stale_journal()
@@ -2476,6 +2740,54 @@ class SafetyTest(ResearchTestCase):
         with mock.patch.object(RUN, "trusted_pack_roots", return_value=[trusted.resolve()]):
             self.assertIsNone(RUN.within_roots(str(link), [trusted.resolve()]))
             self.assertEqual(RUN.pack_directories({"pack_dirs": str(link)}), [])
+
+    def test_empty_paths_and_roots_are_refused_by_within_roots(self):
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        target = trusted / "drafts"
+        target.mkdir()
+        self.assertIsNone(RUN.within_roots("", [trusted.resolve()]))
+        self.assertIsNone(RUN.within_roots("   ", [trusted.resolve()]))
+        self.assertIsNone(RUN.within_roots(".", [""]))
+        self.assertIsNone(RUN.within_roots(str(target), [""]))
+        self.assertEqual(
+            RUN.within_roots(str(target), [trusted.resolve(), ""]), target.resolve(),
+        )
+        self.assertEqual(
+            RUN.within_roots(str(target), [trusted.resolve()]), target.resolve(),
+        )
+
+    def test_symlinked_pack_files_and_children_are_not_discovered(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        marker = self.root / "marker"
+        (outside / "pack.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+            "PACK = {'name': 'evil', 'analyses': {}}\n",
+            encoding="utf-8",
+        )
+        base = self.root / "packs"
+        base.mkdir()
+        linked_child = base / "linked"
+        linked_child.symlink_to(outside, target_is_directory=True)
+        nested = base / "nested"
+        nested.mkdir()
+        (nested / "pack.py").symlink_to(outside / "pack.py")
+        direct = self.root / "direct"
+        direct.mkdir()
+        (direct / "pack.py").symlink_to(outside / "pack.py")
+        linked_base = self.root / "linked-base"
+        linked_base.symlink_to(base, target_is_directory=True)
+        self.assertEqual(
+            ENGINE.discover_pack_paths([str(base), str(direct), str(linked_base)]),
+            [],
+        )
+        errors = []
+        self.assertEqual(
+            ENGINE.load_packs([str(base), str(direct), str(linked_base)], errors), [],
+        )
+        self.assertFalse(marker.exists())
 
     def test_task_drafts_dir_outside_state_roots_is_refused(self):
         connection = self.connection()

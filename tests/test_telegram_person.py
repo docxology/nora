@@ -52,6 +52,9 @@ def test_allow_adds_user_to_telegram_allow_from(tmp_path: Path, monkeypatch) -> 
     assert saved["channels"]["telegram"]["allow_from"] == ["alice", "12345", "bob"]
     assert saved["channels"]["telegram"]["token"] == "t"
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    backups = list(tmp_path.glob("config.json.bak.*"))
+    assert backups
+    assert all(stat.S_IMODE(backup.stat().st_mode) == 0o600 for backup in backups)
     assert person.allow("ALICE")["status"] == "already_allowed"
     assert person.allow("bob")["status"] == "already_allowed"
 
@@ -85,7 +88,9 @@ def test_find_records_single_new_private_chat(tmp_path: Path, monkeypatch) -> No
     assert "TELEGRAM_CHAT_ID=999" in lines
     assert "# keep this comment" in lines
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    assert list(tmp_path.glob("telegram.env.bak.*"))
+    backups = list(tmp_path.glob("telegram.env.bak.*"))
+    assert backups
+    assert all(stat.S_IMODE(backup.stat().st_mode) == 0o600 for backup in backups)
     assert person.find()["status"] == "already_set"
 
 
@@ -186,3 +191,48 @@ def test_status_reports_counts_without_leaking_ids(tmp_path: Path, monkeypatch) 
     }
     assert "111" not in json.dumps(result)
     assert "333" not in json.dumps(result)
+
+
+def test_write_private_rejects_symlink_target_and_ignores_predictable_paths(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    person = load_person()
+    env_file, _config, _sessions = configure_paths(person, monkeypatch, tmp_path)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("ORIGINAL", encoding="utf-8")
+    env_file.symlink_to(victim)
+    with pytest.raises(RuntimeError):
+        person.set_person("4242")
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL"
+    assert env_file.is_symlink()
+    assert not list(tmp_path.glob("telegram.env.bak.*"))
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    env_file.unlink()
+    env_file.write_text("KEEP=1\n", encoding="utf-8")
+    victim2 = tmp_path / "victim2.txt"
+    victim2.write_text("SAFE", encoding="utf-8")
+    predictable_new = tmp_path / "telegram.env.new"
+    predictable_new.symlink_to(victim2)
+    monkeypatch.setattr(person.time, "strftime", lambda _fmt: "20261227_000000")
+    predictable_backup = tmp_path / "telegram.env.bak.20261227_000000"
+    predictable_backup.symlink_to(victim2)
+    assert person.set_person("4242")["status"] == "set"
+    assert victim2.read_text(encoding="utf-8") == "SAFE"
+    assert predictable_new.is_symlink()
+    assert predictable_backup.is_symlink()
+    values = person.env_values(person.read_env())
+    assert values["TELEGRAM_PERSON_CHAT_ID"] == "4242"
+    assert values["KEEP"] == "1"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    backups = [path for path in tmp_path.glob("telegram.env.bak.*") if not path.is_symlink()]
+    assert len(backups) == 1
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    assert backups[0].read_text(encoding="utf-8") == "KEEP=1\n"
+    assert not list(tmp_path.glob(".telegram.env.*.tmp"))
+
+    directory = tmp_path / "settings-dir"
+    directory.mkdir()
+    with pytest.raises(RuntimeError):
+        person.write_private(str(directory), "text")
+    assert directory.is_dir()

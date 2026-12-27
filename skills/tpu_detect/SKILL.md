@@ -33,7 +33,14 @@ Executes high-speed YOLOv8 detection using the Cvitek TDL SDK.
 
 ### Output contract
 The wrapper captures native detector stdout/stderr and returns pure JSON.
-- `SKILL_THRESHOLD` is validated as a finite number.
+- Inputs must be absolute ASCII paths without `..` or symlink escapes:
+  `SKILL_MODEL_PATH` must resolve under the configured model roots
+  (`/root/models`, `/root/libs_patch`, `/root/cvitek-tdl-sdk-sg200x/cvimodel`,
+  `NORA_MODEL_DIRS`, and configured media roots); `SKILL_IMAGE_PATH` must
+  resolve under configured media roots or the exact legacy capture files.
+  Missing/non-regular files and option-injection-style values are rejected.
+- `SKILL_THRESHOLD` is validated as a finite ASCII number and passed to the
+  detector in numeric form.
 - Missing/non-executable native binaries, nonzero exits, timeouts and
   non-JSON/unsupported output produce `status: "error"` JSON with a nonzero
   exit code.
