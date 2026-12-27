@@ -49,13 +49,15 @@ def configured_records(repo):
         return []
     try:  # the test and desktop configurations are JSON-compatible
         parsed = json.loads(text)
-        return parsed.get("fields") or []
+        if isinstance(parsed, dict):
+            return parsed.get("fields") or []
     except ValueError:
         pass
     try:
         import yaml
         parsed = yaml.safe_load(text) or {}
-        return parsed.get("fields") or []
+        if isinstance(parsed, dict):
+            return parsed.get("fields") or []
     except Exception:
         pass
     fields = []
@@ -72,9 +74,42 @@ def configured_fields(repo):
             "id": str(item["id"]),
             "name": str(item.get("name") or item["id"]),
             "variety": str(item.get("variety") or (item.get("metadata") or {}).get("variety") or ""),
+            "metadata": item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
         }
         for item in configured_records(repo) if isinstance(item, dict) and item.get("id")
     ]
+
+
+def field_season_window(record):
+    """The field's own season dates and months, matching season_gate defaults."""
+    record = record if isinstance(record, dict) else {}
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    start = str(
+        metadata.get("leaf_10cm_mm_dd")
+        or metadata.get("season_start_mm_dd")
+        or record.get("leaf_10cm_mm_dd")
+        or "04-01"
+    )
+    end = str(
+        metadata.get("season_end_mm_dd")
+        or record.get("season_end_mm_dd")
+        or "09-30"
+    )
+    match_start = re.fullmatch(r"(\d{2})-(\d{2})", start)
+    match_end = re.fullmatch(r"(\d{2})-(\d{2})", end)
+    if not match_start:
+        start = "04-01"
+        match_start = re.fullmatch(r"(\d{2})-(\d{2})", start)
+    if not match_end:
+        end = "09-30"
+        match_end = re.fullmatch(r"(\d{2})-(\d{2})", end)
+    start_month = int(match_start.group(1))
+    end_month = int(match_end.group(1))
+    if start_month <= end_month:
+        months = list(range(start_month, end_month + 1))
+    else:
+        months = list(range(start_month, 13)) + list(range(1, end_month + 1))
+    return start, start_month, months
 
 
 def black_rot_source(repo, field_id, columns, label=None):
@@ -387,6 +422,11 @@ def study_questions(context):
     if not entities:
         return []
     fields = {item["id"]: item for item in configured_fields(repo)}
+    records = {
+        str(item["id"]): item
+        for item in configured_records(repo)
+        if isinstance(item, dict) and item.get("id")
+    }
     groups = {}
     for entity in entities:
         if entity["kind"] == "field" and entity["entity_id"] in fields:
@@ -401,7 +441,9 @@ def study_questions(context):
         site = f"{fields[anchor['entity_id']]['name']} ({anchor['station']})"
         member_ids = [member["entity_id"] for member in members]
         metadata = {"entities": member_ids, "station": anchor["station"]}
-        season_start = "04-01"
+        season_start, season_start_month, season_months = field_season_window(
+            records.get(anchor["entity_id"]) or fields.get(anchor["entity_id"]),
+        )
         for study in DISEASE_STUDIES:
             for entity in [anchor] + stations:
                 own = entity is anchor
@@ -423,7 +465,7 @@ def study_questions(context):
                         "key": study["key"], "measure": "days_at_or_above",
                         "threshold": study["threshold"], "label": study["label"],
                         "unit": "days", "evidence_kind": "modelled",
-                        "season_start_month": 4,
+                        "season_start_month": season_start_month,
                     }),
                 })
             # Site against site over the season and month by month (opposite
@@ -595,7 +637,7 @@ def study_questions(context):
                 "source": station_readings(main_db, anchor["station"]),
                 "label": f"station {anchor['station']} temperature readings",
                 "window_days": 45, "min_hours": 20, "exclude_recent_days": 2,
-                "season_months": [4, 5, 6, 7, 8, 9, 10],
+                "season_months": season_months,
             }),
         })
     return questions
@@ -663,8 +705,9 @@ def calibration_sources(context):
             "alerts": {
                 "kind": "sqlite", "path": str(database), "table": "proposals",
                 "columns": ["notified_at", "kind"], "time_column": "notified_at",
-                "where": "field_id = ?", "where_values": [field["id"]],
-                "label": "proactive proposals",
+                "where": "field_id = ? AND kind = 'field_check'",
+                "where_values": [field["id"]],
+                "label": "proactive field alerts",
             },
             "outcomes": {
                 "kind": "sqlite", "path": str(database), "table": "operations",

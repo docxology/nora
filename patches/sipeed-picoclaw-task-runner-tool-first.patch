@@ -42,16 +42,13 @@ index 419664e..b1d4a7d 100644
  		opts.ForcedSkills = append(opts.ForcedSkills, pending...)
  		logger.InfoCF("agent", "Applying pending skill override",
 diff --git a/pkg/agent/agent_outbound.go b/pkg/agent/agent_outbound.go
-index b19ea75..c1118f1 100644
+index b19ea75..375f437 100644
 --- a/pkg/agent/agent_outbound.go
 +++ b/pkg/agent/agent_outbound.go
-@@ -73,6 +73,13 @@ func (al *AgentLoop) PublishResponseIfNeeded(ctx context.Context, channel, chatI
+@@ -73,6 +73,10 @@ func (al *AgentLoop) PublishResponseIfNeeded(ctx context.Context, channel, chatI
  		return
  	}
  
-+	if al.publishStructuredResponseIfNeeded(ctx, channel, chatID, sessionKey, response) {
-+		return
-+	}
 +	if looksLikeStaleVineyardSummary(response) {
 +		response = "Blocked stale vineyard answer: session memory is not a truth source. Call daily-vineyard-briefing and send its structured send_text plus photo attachments."
 +	}
@@ -85,15 +82,16 @@ index 74c278f..fbbd4b7 100644
  ## Workspace
  Your workspace is at: %s
 diff --git a/pkg/agent/pipeline_execute.go b/pkg/agent/pipeline_execute.go
-index 59e3331..38921a1 100644
+index 59e3331..e422a2c 100644
 --- a/pkg/agent/pipeline_execute.go
 +++ b/pkg/agent/pipeline_execute.go
-@@ -615,6 +615,14 @@ toolLoop:
+@@ -615,6 +615,15 @@ toolLoop:
  			toolResult = tools.ErrorResult("hook returned nil tool result")
  		}
  
 +		if !toolResult.IsError && !toolResult.ResponseHandled &&
-+			al.publishStructuredResponseIfNeeded(ctx, ts.channel, ts.chatID, ts.sessionKey, toolResult.ForLLM) {
++			isTrustedStructuredSkillTool(toolName) &&
++			al.publishStructuredResponseIfNeeded(ctx, ts.channel, ts.chatID, ts.sessionKey, toolResult.ForLLM, true) {
 +			toolResult.ResponseHandled = true
 +			toolResult.Silent = true
 +			toolResult.ForUser = ""
@@ -147,10 +145,10 @@ index d42f109..1d874cd 100644
  		finalMsg := providers.Message{
 diff --git a/pkg/agent/vineyard_structured_delivery.go b/pkg/agent/vineyard_structured_delivery.go
 new file mode 100644
-index 0000000..b922245
+index 0000000..514014c
 --- /dev/null
 +++ b/pkg/agent/vineyard_structured_delivery.go
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,943 @@
 +// PicoClaw - Ultra-lightweight personal AI agent
 +
 +package agent
@@ -160,6 +158,8 @@ index 0000000..b922245
 +	"context"
 +	"encoding/json"
 +	"fmt"
++	"io"
++	"net/http"
 +	"os"
 +	"os/exec"
 +	"path/filepath"
@@ -168,6 +168,7 @@ index 0000000..b922245
 +	"unicode"
 +
 +	"github.com/sipeed/picoclaw/pkg/bus"
++	"github.com/sipeed/picoclaw/pkg/config"
 +	"github.com/sipeed/picoclaw/pkg/constants"
 +	"github.com/sipeed/picoclaw/pkg/logger"
 +	"github.com/sipeed/picoclaw/pkg/media"
@@ -198,7 +199,10 @@ index 0000000..b922245
 +	Disease    string `json:"disease"`
 +}
 +
-+func (al *AgentLoop) publishStructuredResponseIfNeeded(ctx context.Context, channel, chatID, sessionKey, response string) bool {
++func (al *AgentLoop) publishStructuredResponseIfNeeded(ctx context.Context, channel, chatID, sessionKey, response string, trustedEnvelope bool) bool {
++	if !trustedEnvelope {
++		return false
++	}
 +	payload, ok := parseStructuredTelegramPayload(response)
 +	if !ok {
 +		return false
@@ -313,25 +317,23 @@ index 0000000..b922245
 +	if al.mediaStore == nil {
 +		return nil
 +	}
++	roots := al.structuredMediaRoots()
 +	parts := make([]bus.MediaPart, 0, len(attachments))
 +	for _, attachment := range attachments {
 +		path := firstNonEmpty(attachment.Path, attachment.SourcePath)
 +		if path == "" {
 +			continue
 +		}
-+		if _, err := os.Stat(path); err != nil {
-+			logger.WarnCF("agent", "Structured media path does not exist", map[string]any{
++		resolved, contentType, err := resolveStructuredMediaPath(path, roots)
++		if err != nil {
++			logger.WarnCF("agent", "Rejected structured media path", map[string]any{
 +				"path":  path,
 +				"error": err.Error(),
 +			})
 +			continue
 +		}
-+		contentType := attachment.MimeType
-+		if contentType == "" {
-+			contentType = "image/png"
-+		}
-+		ref, err := al.mediaStore.Store(path, media.MediaMeta{
-+			Filename:      filepath.Base(path),
++		ref, err := al.mediaStore.Store(resolved, media.MediaMeta{
++			Filename:      filepath.Base(resolved),
 +			ContentType:   contentType,
 +			Source:        "structured-skill-payload",
 +			CleanupPolicy: media.CleanupPolicyForgetOnly,
@@ -344,14 +346,169 @@ index 0000000..b922245
 +			continue
 +		}
 +		parts = append(parts, bus.MediaPart{
-+			Type:        mediaPartType(attachment.Type, contentType, path),
++			Type:        mediaPartType(attachment.Type, contentType, resolved),
 +			Ref:         ref,
 +			Caption:     attachment.Caption,
-+			Filename:    filepath.Base(path),
++			Filename:    filepath.Base(resolved),
 +			ContentType: contentType,
 +		})
 +	}
 +	return parts
++}
++
++const structuredMediaMaxBytes = int64(config.DefaultMaxMediaSize)
++
++var structuredMediaContentTypes = map[string]string{
++	".png":  "image/png",
++	".jpg":  "image/jpeg",
++	".jpeg": "image/jpeg",
++	".webp": "image/webp",
++	".gif":  "image/gif",
++}
++
++func isTrustedStructuredSkillTool(toolName string) bool {
++	name := strings.ToLower(strings.TrimSpace(toolName))
++	if name == "" {
++		return false
++	}
++	switch name {
++	case "call_skill", "run_skill", "skill",
++		"daily-vineyard-briefing", "daily_vineyard_briefing",
++		"black-rot-risk", "black_rot_risk",
++		"proactive-field-agent", "proactive_field_agent",
++		"farmer-notify", "farmer_notify",
++		"farmer-feedback-capture", "farmer_feedback_capture",
++		"vineyard-model-explainer", "vineyard_model_explainer":
++		return true
++	}
++	if strings.HasPrefix(name, "mcp_") {
++		for _, marker := range []string{
++			"call_skill", "run_skill",
++			"daily-vineyard-briefing", "daily_vineyard_briefing",
++			"black-rot-risk", "black_rot_risk",
++			"proactive-field-agent", "proactive_field_agent",
++			"farmer-notify", "farmer_notify",
++			"farmer-feedback-capture", "farmer_feedback_capture",
++			"vineyard-model-explainer", "vineyard_model_explainer",
++		} {
++			if strings.Contains(name, marker) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (al *AgentLoop) structuredMediaRoots() []string {
++	workspace := ""
++	if al != nil && al.cfg != nil {
++		workspace = strings.TrimSpace(al.cfg.WorkspacePath())
++	}
++	if workspace == "" {
++		workspace = strings.TrimSpace(os.Getenv("PICOCLAW_AGENTS_DEFAULTS_WORKSPACE"))
++	}
++	if workspace == "" {
++		workspace = "/root/.picoclaw/workspace"
++	}
++	return []string{
++		"/root/nano-os-agent/artifacts",
++		"/root/nano-os-agent/results",
++		filepath.Join(workspace, "artifacts"),
++		filepath.Join(workspace, "goidanich", "results"),
++		filepath.Join(workspace, "results"),
++		"/tmp/picoclaw_outbox",
++		"/tmp/observations",
++		"/tmp/monitors",
++		"/tmp/nano-task-runner",
++	}
++}
++
++func resolveStructuredMediaPath(path string, roots []string) (string, string, error) {
++	trimmed := strings.TrimSpace(path)
++	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
++		return "", "", fmt.Errorf("invalid media path")
++	}
++	clean, err := filepath.Abs(filepath.Clean(trimmed))
++	if err != nil || clean == "" {
++		return "", "", fmt.Errorf("invalid media path")
++	}
++	ext := strings.ToLower(filepath.Ext(clean))
++	contentType, ok := structuredMediaContentTypes[ext]
++	if !ok {
++		return "", "", fmt.Errorf("unsupported media extension %q", ext)
++	}
++	resolved, err := resolveRegularMediaPath(clean, roots)
++	if err != nil {
++		return "", "", err
++	}
++	file, err := os.Open(resolved)
++	if err != nil {
++		return "", "", fmt.Errorf("media path could not be opened: %w", err)
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil {
++		return "", "", fmt.Errorf("media path could not be stat'ed: %w", err)
++	}
++	if !info.Mode().IsRegular() {
++		return "", "", fmt.Errorf("media path must be a regular file")
++	}
++	if info.Size() <= 0 {
++		return "", "", fmt.Errorf("media file is empty")
++	}
++	if info.Size() > structuredMediaMaxBytes {
++		return "", "", fmt.Errorf("media file exceeds %d bytes", structuredMediaMaxBytes)
++	}
++	header := make([]byte, 512)
++	n, readErr := file.Read(header)
++	if readErr != nil && readErr != io.EOF {
++		return "", "", fmt.Errorf("media file could not be read: %w", readErr)
++	}
++	detected := http.DetectContentType(header[:n])
++	if !strings.HasPrefix(detected, contentType) {
++		return "", "", fmt.Errorf("media content type %q does not match extension %q", detected, ext)
++	}
++	return resolved, contentType, nil
++}
++
++func resolveRegularMediaPath(clean string, roots []string) (string, error) {
++	for _, root := range roots {
++		root = strings.TrimSpace(root)
++		if root == "" {
++			continue
++		}
++		rootAbs, err := filepath.Abs(filepath.Clean(root))
++		if err != nil || rootAbs == "" {
++			continue
++		}
++		rel, err := filepath.Rel(rootAbs, clean)
++		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			continue
++		}
++		rootResolved, err := filepath.EvalSymlinks(rootAbs)
++		if err != nil {
++			continue
++		}
++		resolved, err := filepath.EvalSymlinks(clean)
++		if err != nil {
++			return "", fmt.Errorf("media path could not be resolved: %w", err)
++		}
++		if resolved != filepath.Join(rootResolved, rel) {
++			return "", fmt.Errorf("media path must not traverse symlinks")
++		}
++		info, err := os.Lstat(clean)
++		if err != nil {
++			return "", fmt.Errorf("media path not found: %w", err)
++		}
++		if info.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("media symlinks are not allowed")
++		}
++		if !info.Mode().IsRegular() {
++			return "", fmt.Errorf("media path must be a regular file")
++		}
++		return resolved, nil
++	}
++	return "", fmt.Errorf("media path is outside approved artifact directories")
 +}
 +
 +func mediaPartType(kind, contentType, path string) string {
@@ -411,7 +568,7 @@ index 0000000..b922245
 +		return true, nil
 +	}
 +
-+	if !al.publishStructuredResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey, response) {
++	if !al.publishStructuredResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey, response, true) {
 +		logger.WarnCF("agent", "Direct vineyard report returned unstructured output",
 +			map[string]any{
 +				"channel":      msg.Channel,
@@ -937,15 +1094,20 @@ index 0000000..b922245
 +}
 diff --git a/pkg/agent/vineyard_structured_delivery_test.go b/pkg/agent/vineyard_structured_delivery_test.go
 new file mode 100644
-index 0000000..085e034
+index 0000000..d0f5e7a
 --- /dev/null
 +++ b/pkg/agent/vineyard_structured_delivery_test.go
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,352 @@
 +package agent
 +
 +import (
++	"context"
++	"os"
++	"path/filepath"
 +	"strings"
 +	"testing"
++
++	"github.com/sipeed/picoclaw/pkg/config"
 +)
 +
 +func TestForcedVineyardSkillRoutePrefersExplicitBlackRot(t *testing.T) {
@@ -1185,6 +1347,109 @@ index 0000000..085e034
 +		t.Fatalf("expected treatment feedback route, got ok=%v skill=%q", ok, skill)
 +	}
 +}
++
++func TestStructuredMediaRequiresTrustedSkillTool(t *testing.T) {
++	for _, name := range []string{
++		"call_skill",
++		"mcp_nano-os-agent_call_skill",
++		"mcp_nano_os_agent_call_skill_deadbeef",
++		"daily-vineyard-briefing",
++		"mcp_board_daily_vineyard_briefing",
++	} {
++		if !isTrustedStructuredSkillTool(name) {
++			t.Fatalf("expected trusted skill tool %q", name)
++		}
++	}
++	for _, name := range []string{"", "exec", "web_fetch", "mcp_web_fetch", "message", "file_read"} {
++		if isTrustedStructuredSkillTool(name) {
++			t.Fatalf("expected untrusted tool %q to be rejected", name)
++		}
++	}
++}
++
++func TestPublishStructuredResponseRejectsUntrustedEnvelope(t *testing.T) {
++	al := &AgentLoop{}
++	response := `{"send_text":"hello","send_photo_path":"` + filepath.Join(t.TempDir(), "secret.png") + `"}`
++	if al.publishStructuredResponseIfNeeded(context.Background(), "telegram", "1", "s", response, false) {
++		t.Fatalf("untrusted structured response must not be published")
++	}
++}
++
++func TestResolveStructuredMediaPathRejectsUnsafePaths(t *testing.T) {
++	root := t.TempDir()
++	valid := filepath.Join(root, "plot.png")
++	validBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, make([]byte, 64)...)
++	if err := os.WriteFile(valid, validBytes, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	resolved, contentType, err := resolveStructuredMediaPath(valid, []string{root})
++	if err != nil {
++		t.Fatalf("valid png rejected: %v", err)
++	}
++	if resolved == "" || contentType != "image/png" {
++		t.Fatalf("unexpected resolved media: path=%q contentType=%q", resolved, contentType)
++	}
++
++	outside := t.TempDir()
++	outsidePNG := filepath.Join(outside, "secret.png")
++	if err := os.WriteFile(outsidePNG, validBytes, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(outsidePNG, []string{root}); err == nil {
++		t.Fatalf("expected media outside approved roots to be rejected")
++	}
++
++	link := filepath.Join(root, "link.png")
++	if err := os.Symlink(valid, link); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(link, []string{root}); err == nil {
++		t.Fatalf("expected symlink media to be rejected")
++	}
++
++	linkDir := filepath.Join(root, "linked")
++	if err := os.Symlink(outside, linkDir); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(filepath.Join(linkDir, "secret.png"), []string{root}); err == nil {
++		t.Fatalf("expected symlinked parent directory to be rejected")
++	}
++
++	fake := filepath.Join(root, "fake.png")
++	if err := os.WriteFile(fake, []byte("<html><script>alert(1)</script></html>"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(fake, []string{root}); err == nil {
++		t.Fatalf("expected MIME mismatch to be rejected")
++	}
++
++	svg := filepath.Join(root, "plot.svg")
++	if err := os.WriteFile(svg, []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(svg, []string{root}); err == nil {
++		t.Fatalf("expected SVG media to be rejected")
++	}
++
++	empty := filepath.Join(root, "empty.png")
++	if err := os.WriteFile(empty, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(empty, []string{root}); err == nil {
++		t.Fatalf("expected empty media to be rejected")
++	}
++
++	oversized := filepath.Join(root, "oversized.png")
++	if err := os.WriteFile(oversized, validBytes, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Truncate(oversized, int64(config.DefaultMaxMediaSize)+1); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := resolveStructuredMediaPath(oversized, []string{root}); err == nil {
++		t.Fatalf("expected oversized media to be rejected")
++	}
++}
 diff --git a/pkg/commands/cmd_start.go b/pkg/commands/cmd_start.go
 index 8b500aa..7980d4b 100644
 --- a/pkg/commands/cmd_start.go
@@ -1252,17 +1517,19 @@ index abd3196..ac4414c 100644
  
 diff --git a/web/backend/api/task_runner.go b/web/backend/api/task_runner.go
 new file mode 100644
-index 0000000..27c73de
+index 0000000..447da6c
 --- /dev/null
 +++ b/web/backend/api/task_runner.go
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,1098 @@
 +package api
 +
 +import (
 +	"context"
 +	"encoding/json"
 +	"fmt"
++	"io"
 +	"io/fs"
++	"mime"
 +	"net/http"
 +	"net/url"
 +	"os"
@@ -1272,12 +1539,27 @@ index 0000000..27c73de
 +	"sort"
 +	"strings"
 +	"time"
++
++	"gopkg.in/yaml.v3"
 +)
 +
 +const (
 +	defaultNanoOSAgentBinary = defaultNanoOSAgentRoot + "/nano-os-agent"
 +	taskRunnerRoot           = "/tmp/nano-task-runner"
 +)
++
++var taskRunnerArtifactContentTypes = map[string]string{
++	".png":   "image/png",
++	".jpg":   "image/jpeg",
++	".jpeg":  "image/jpeg",
++	".webp":  "image/webp",
++	".svg":   "image/svg+xml",
++	".json":  "application/json; charset=utf-8",
++	".jsonl": "application/json; charset=utf-8",
++	".md":    "text/plain; charset=utf-8",
++	".txt":   "text/plain; charset=utf-8",
++	".log":   "text/plain; charset=utf-8",
++}
 +
 +type taskRunnerRunRequest struct {
 +	Path string `json:"path"`
@@ -1355,59 +1637,54 @@ index 0000000..27c73de
 +		return
 +	}
 +
-+	runID := taskRunnerRunID(taskPath)
-+	runTaskDir := filepath.Join(taskRunnerRoot, "tasks")
-+	if err := os.MkdirAll(runTaskDir, 0o755); err != nil {
-+		http.Error(w, err.Error(), http.StatusInternalServerError)
-+		return
-+	}
-+	runPath := filepath.Join(runTaskDir, runID+".yaml")
-+	logPath := filepath.Join(taskRunnerRoot, runID+".log")
-+	metaPath := filepath.Join(taskRunnerRoot, runID+".json")
-+	if err := os.WriteFile(runPath, raw, 0o644); err != nil {
-+		http.Error(w, err.Error(), http.StatusInternalServerError)
-+		return
-+	}
-+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
++	files, err := createTaskRunnerRunFiles(taskRunnerRoot, taskPath, raw)
 +	if err != nil {
 +		http.Error(w, err.Error(), http.StatusInternalServerError)
 +		return
 +	}
-+
-+	cmd := exec.Command(defaultNanoOSAgentBinary, "--once", runPath)
++	cmd := exec.Command(defaultNanoOSAgentBinary, "--once", files.RunPath)
 +	cmd.Dir = defaultNanoOSAgentRoot
-+	cmd.Stdout = logFile
-+	cmd.Stderr = logFile
++	cmd.Stdout = files.LogFile
++	cmd.Stderr = files.LogFile
 +	if err := cmd.Start(); err != nil {
-+		_ = logFile.Close()
++		_ = files.LogFile.Close()
++		_ = os.RemoveAll(files.Dir)
 +		http.Error(w, err.Error(), http.StatusInternalServerError)
 +		return
 +	}
 +	meta := taskRunnerRunMeta{
-+		ID:         runID,
++		ID:         files.ID,
 +		SourcePath: taskPath,
-+		RunPath:    runPath,
-+		LogPath:    logPath,
++		RunPath:    files.RunPath,
++		LogPath:    files.LogPath,
 +		PID:        cmd.Process.Pid,
 +		Status:     "running",
 +		StartedAt:  time.Now().UTC().Format(time.RFC3339),
 +	}
-+	writeTaskRunnerRunMeta(metaPath, meta)
++	if err := writeTaskRunnerRunMeta(files.Dir, meta); err != nil {
++		_ = cmd.Process.Kill()
++		_ = cmd.Wait()
++		_ = files.LogFile.Close()
++		_ = os.RemoveAll(files.Dir)
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	responseMeta := meta
 +
 +	go func() {
 +		waitErr := cmd.Wait()
-+		_ = logFile.Close()
++		_ = files.LogFile.Close()
 +		meta.Status = "completed"
 +		if waitErr != nil {
 +			meta.Status = "failed"
 +			meta.Error = waitErr.Error()
 +		}
 +		meta.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-+		writeTaskRunnerRunMeta(metaPath, meta)
++		_ = writeTaskRunnerRunMeta(files.Dir, meta)
 +	}()
 +
 +	w.Header().Set("Content-Type", "application/json")
-+	_ = json.NewEncoder(w).Encode(meta)
++	_ = json.NewEncoder(w).Encode(responseMeta)
 +}
 +
 +func (h *Handler) handleTaskRunnerArtifact(w http.ResponseWriter, r *http.Request) {
@@ -1419,8 +1696,45 @@ index 0000000..27c73de
 +		http.Error(w, err.Error(), http.StatusBadRequest)
 +		return
 +	}
++	ext := strings.ToLower(filepath.Ext(clean))
++	contentType, ok := taskRunnerArtifactContentTypes[ext]
++	if !ok {
++		http.Error(w, "artifact extension is not served", http.StatusBadRequest)
++		return
++	}
++	file, err := os.Open(clean)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusNotFound)
++		return
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusNotFound)
++		return
++	}
++	if !info.Mode().IsRegular() {
++		http.Error(w, "artifact must be a regular file", http.StatusBadRequest)
++		return
++	}
++	if err := validateTaskRunnerArtifactContent(file, ext, contentType); err != nil {
++		http.Error(w, err.Error(), http.StatusBadRequest)
++		return
++	}
++	disposition := "attachment"
++	if isTaskRunnerRasterImageExt(ext) {
++		disposition = "inline"
++	}
++	dispositionHeader := mime.FormatMediaType(disposition, map[string]string{"filename": filepath.Base(clean)})
++	if dispositionHeader == "" {
++		dispositionHeader = disposition
++	}
 +	w.Header().Set("Cache-Control", "no-store")
-+	http.ServeFile(w, r, clean)
++	w.Header().Set("Content-Type", contentType)
++	w.Header().Set("Content-Disposition", dispositionHeader)
++	w.Header().Set("X-Content-Type-Options", "nosniff")
++	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
++	http.ServeContent(w, r, filepath.Base(clean), info.ModTime(), file)
 +}
 +
 +func (h *Handler) handleTaskRunnerDeleteArtifact(w http.ResponseWriter, r *http.Request) {
@@ -1432,13 +1746,13 @@ index 0000000..27c73de
 +		http.Error(w, err.Error(), http.StatusBadRequest)
 +		return
 +	}
-+	info, err := os.Stat(clean)
++	info, err := os.Lstat(clean)
 +	if err != nil {
 +		http.Error(w, err.Error(), http.StatusNotFound)
 +		return
 +	}
-+	if info.IsDir() {
-+		http.Error(w, "artifact delete only supports files", http.StatusBadRequest)
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		http.Error(w, "artifact delete only supports regular files", http.StatusBadRequest)
 +		return
 +	}
 +	if err := os.Remove(clean); err != nil {
@@ -1447,6 +1761,34 @@ index 0000000..27c73de
 +	}
 +	w.Header().Set("Content-Type", "application/json")
 +	_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "path": clean})
++}
++
++func isTaskRunnerRasterImageExt(ext string) bool {
++	switch ext {
++	case ".png", ".jpg", ".jpeg", ".webp":
++		return true
++	}
++	return false
++}
++
++func validateTaskRunnerArtifactContent(file *os.File, ext, contentType string) error {
++	if !isTaskRunnerRasterImageExt(ext) {
++		return nil
++	}
++	header := make([]byte, 512)
++	n, err := file.Read(header)
++	if err != nil && err != io.EOF {
++		return fmt.Errorf("read artifact header: %w", err)
++	}
++	if _, err := file.Seek(0, io.SeekStart); err != nil {
++		return fmt.Errorf("rewind artifact: %w", err)
++	}
++	detected := http.DetectContentType(header[:n])
++	expected := strings.TrimSpace(strings.Split(contentType, ";")[0])
++	if detected != expected {
++		return fmt.Errorf("artifact content type %q does not match extension %q", detected, ext)
++	}
++	return nil
 +}
 +
 +func taskRunnerTaskDirs(workspace string) []string {
@@ -1509,6 +1851,13 @@ index 0000000..27c73de
 +			if !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
 +				return nil
 +			}
++			if d.Type()&os.ModeSymlink != 0 {
++				return nil
++			}
++			info, infoErr := d.Info()
++			if infoErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++				return nil
++			}
 +			raw, err := os.ReadFile(path)
 +			if err != nil {
 +				return nil
@@ -1528,18 +1877,30 @@ index 0000000..27c73de
 +}
 +
 +func analyzeTaskFile(path string, raw []byte) map[string]any {
-+	actions := yamlScalars(raw, "action")
-+	skillNames := yamlScalars(raw, "skill_name")
-+	status := firstNonEmpty(yamlScalar(raw, "status"), "unknown")
++	summary, parseErr := parseTaskRunnerYAML(raw)
++	actions := summary.Actions
++	skillNames := summary.SkillNames
++	status := firstNonEmpty(summary.Status, "unknown")
 +	unsafeReasons := []string{}
++	if parseErr != nil {
++		unsafeReasons = append(unsafeReasons, "task YAML could not be parsed: "+parseErr.Error())
++	}
++	blockedAction := false
 +	for _, action := range actions {
-+		switch action {
++		switch strings.ToLower(strings.TrimSpace(action)) {
 +		case "shell_cmd", "run_python_code":
-+			unsafeReasons = append(unsafeReasons, "raw code/shell task is blocked in web Task Runner")
++			blockedAction = true
 +		}
 +	}
-+	if strings.Contains(string(raw), "repeat:") {
++	if blockedAction {
++		unsafeReasons = append(unsafeReasons, "raw code/shell task is blocked in web Task Runner")
++	}
++	if summary.HasRepeat {
 +		unsafeReasons = append(unsafeReasons, "repeat/long-running task must be launched from nano-os-agent policy, not the web one-shot runner")
++	}
++	if summary.HasSubtasks || len(summary.ExternalFileRefs) > 0 {
++		unsafeReasons = append(unsafeReasons,
++			"task contains subtasks or external task file references; web Task Runner only accepts self-contained one-shot tasks")
 +	}
 +	reason := "safe one-shot task"
 +	if len(unsafeReasons) > 0 {
@@ -1547,10 +1908,10 @@ index 0000000..27c73de
 +	}
 +	return map[string]any{
 +		"path":        path,
-+		"id":          yamlScalar(raw, "id"),
-+		"name":        yamlScalar(raw, "name"),
++		"id":          summary.ID,
++		"name":        summary.Name,
 +		"status":      status,
-+		"priority":    yamlScalar(raw, "priority"),
++		"priority":    summary.Priority,
 +		"actions":     actions,
 +		"skill_names": skillNames,
 +		"safe_to_run": len(unsafeReasons) == 0,
@@ -1559,37 +1920,347 @@ index 0000000..27c73de
 +	}
 +}
 +
-+func yamlScalars(raw []byte, key string) []string {
-+	seen := map[string]struct{}{}
-+	var out []string
-+	for _, line := range strings.Split(string(raw), "\n") {
-+		k, v, ok := splitYAMLScalar(strings.TrimSpace(strings.TrimPrefix(line, "- ")))
-+		if !ok || k != key || v == "" {
-+			continue
-+		}
-+		if _, exists := seen[v]; exists {
-+			continue
-+		}
-+		seen[v] = struct{}{}
-+		out = append(out, v)
++type taskRunnerYAMLTask struct {
++	ID       string                  `yaml:"id"`
++	Name     string                  `yaml:"name"`
++	Priority any                     `yaml:"priority"`
++	Status   string                  `yaml:"status"`
++	Steps    []taskRunnerYAMLStep    `yaml:"steps"`
++	Subtasks []taskRunnerYAMLSubtask `yaml:"subtasks"`
++	Repeat   *taskRunnerYAMLRepeat   `yaml:"repeat,omitempty"`
++}
++
++type taskRunnerYAMLSubtask struct {
++	ID   string `yaml:"id"`
++	Name string `yaml:"name"`
++	File string `yaml:"file"`
++}
++
++type taskRunnerYAMLStep struct {
++	ID     string                `yaml:"id"`
++	Action string                `yaml:"action"`
++	Repeat *taskRunnerYAMLRepeat `yaml:"repeat,omitempty"`
++}
++
++type taskRunnerYAMLRepeat struct {
++	IntervalSec    int    `yaml:"interval_sec"`
++	MaxIterations  int    `yaml:"max_iterations"`
++	DurationSec    int    `yaml:"duration_sec"`
++	JournalPath    string `yaml:"journal_path"`
++	ContinueOnFail bool   `yaml:"continue_on_fail"`
++}
++
++type taskRunnerYAMLSummary struct {
++	ID               string
++	Name             string
++	Priority         string
++	Status           string
++	Actions          []string
++	SkillNames       []string
++	HasRepeat        bool
++	HasSubtasks      bool
++	ExternalFileRefs []string
++}
++
++func parseTaskRunnerYAML(raw []byte) (taskRunnerYAMLSummary, error) {
++	summary := taskRunnerYAMLSummary{Actions: []string{}, SkillNames: []string{}, ExternalFileRefs: []string{}}
++	var root yaml.Node
++	if err := yaml.Unmarshal(raw, &root); err != nil {
++		return summary, err
 +	}
-+	return out
++	doc := &root
++	if doc.Kind == yaml.DocumentNode {
++		if len(doc.Content) == 0 {
++			return summary, fmt.Errorf("empty task YAML")
++		}
++		doc = doc.Content[0]
++	}
++	if doc == nil || doc.Kind == 0 {
++		return summary, fmt.Errorf("empty task YAML")
++	}
++	seenActions := map[string]struct{}{}
++	seenSkills := map[string]struct{}{}
++	seenRefs := map[string]struct{}{}
++	visited := map[*yaml.Node]bool{}
++	inspectTaskRunnerYAMLNode(doc, &summary, seenActions, seenSkills, seenRefs, visited)
++	if err := decodeTaskRunnerYAML(doc, &summary); err != nil {
++		return summary, err
++	}
++	return summary, nil
++}
++
++func inspectTaskRunnerYAMLNode(node *yaml.Node, summary *taskRunnerYAMLSummary, seenActions, seenSkills, seenRefs map[string]struct{}, visited map[*yaml.Node]bool) {
++	if node == nil || visited[node] {
++		return
++	}
++	visited[node] = true
++	if node.Kind == yaml.AliasNode {
++		inspectTaskRunnerYAMLNode(node.Alias, summary, seenActions, seenSkills, seenRefs, visited)
++		return
++	}
++	switch node.Kind {
++	case yaml.DocumentNode, yaml.SequenceNode:
++		for _, child := range node.Content {
++			inspectTaskRunnerYAMLNode(child, summary, seenActions, seenSkills, seenRefs, visited)
++		}
++	case yaml.MappingNode:
++		for i := 0; i+1 < len(node.Content); i += 2 {
++			keyNode := taskRunnerYAMLNodeValue(node.Content[i])
++			key := ""
++			if keyNode != nil && keyNode.Kind == yaml.ScalarNode {
++				key = strings.ToLower(strings.TrimSpace(keyNode.Value))
++			}
++			valueNode := node.Content[i+1]
++			switch key {
++			case "action":
++				if action, ok := taskRunnerYAMLScalarString(valueNode); ok && action != "" {
++					if _, exists := seenActions[action]; !exists {
++						seenActions[action] = struct{}{}
++						summary.Actions = append(summary.Actions, action)
++					}
++				}
++			case "skill_name":
++				if skill, ok := taskRunnerYAMLScalarString(valueNode); ok && skill != "" {
++					if _, exists := seenSkills[skill]; !exists {
++						seenSkills[skill] = struct{}{}
++						summary.SkillNames = append(summary.SkillNames, skill)
++					}
++				}
++			case "repeat":
++				if taskRunnerYAMLRepeatPresent(valueNode) {
++					summary.HasRepeat = true
++				}
++			case "subtasks", "subtask":
++				if taskRunnerYAMLNonEmpty(valueNode) {
++					summary.HasSubtasks = true
++				}
++			case "file", "task_file", "taskfile", "file_path", "task_path",
++				"include", "includes", "extends", "import", "imports":
++				if taskRunnerYAMLNonEmpty(valueNode) {
++					ref := taskRunnerYAMLReference(valueNode)
++					if ref == "" {
++						ref = key
++					}
++					if _, exists := seenRefs[ref]; !exists {
++						seenRefs[ref] = struct{}{}
++						summary.ExternalFileRefs = append(summary.ExternalFileRefs, ref)
++					}
++				}
++			}
++			inspectTaskRunnerYAMLNode(valueNode, summary, seenActions, seenSkills, seenRefs, visited)
++		}
++	}
++}
++
++func taskRunnerYAMLNodeValue(node *yaml.Node) *yaml.Node {
++	for depth := 0; node != nil && node.Kind == yaml.AliasNode && depth < 32; depth++ {
++		node = node.Alias
++	}
++	return node
++}
++
++func taskRunnerYAMLScalarString(node *yaml.Node) (string, bool) {
++	node = taskRunnerYAMLNodeValue(node)
++	if node == nil || node.Kind != yaml.ScalarNode {
++		return "", false
++	}
++	if node.Tag == "!!null" {
++		return "", true
++	}
++	var value string
++	if err := node.Decode(&value); err != nil {
++		return strings.TrimSpace(node.Value), true
++	}
++	return strings.TrimSpace(value), true
++}
++
++func taskRunnerYAMLRepeatPresent(node *yaml.Node) bool {
++	node = taskRunnerYAMLNodeValue(node)
++	if node == nil {
++		return false
++	}
++	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
++		return false
++	}
++	return true
++}
++
++func taskRunnerYAMLNonEmpty(node *yaml.Node) bool {
++	node = taskRunnerYAMLNodeValue(node)
++	if node == nil {
++		return false
++	}
++	switch node.Kind {
++	case yaml.ScalarNode:
++		if node.Tag == "!!null" {
++			return false
++		}
++		return strings.TrimSpace(node.Value) != ""
++	case yaml.SequenceNode, yaml.MappingNode:
++		return len(node.Content) > 0
++	}
++	return true
++}
++
++func taskRunnerYAMLReference(node *yaml.Node) string {
++	if value, ok := taskRunnerYAMLScalarString(node); ok {
++		return value
++	}
++	return ""
++}
++
++func appendUniqueTaskRunnerRef(refs []string, ref string) []string {
++	ref = strings.TrimSpace(ref)
++	if ref == "" {
++		return refs
++	}
++	for _, existing := range refs {
++		if existing == ref {
++			return refs
++		}
++	}
++	return append(refs, ref)
++}
++
++func decodeTaskRunnerYAML(doc *yaml.Node, summary *taskRunnerYAMLSummary) error {
++	var tasks []taskRunnerYAMLTask
++	switch doc.Kind {
++	case yaml.SequenceNode:
++		if err := doc.Decode(&tasks); err != nil {
++			return err
++		}
++	case yaml.MappingNode:
++		if taskRunnerYAMLMappingHasKey(doc, "task") {
++			var wrapper struct {
++				Task *taskRunnerYAMLTask `yaml:"task"`
++			}
++			if err := doc.Decode(&wrapper); err != nil {
++				return err
++			}
++			if wrapper.Task == nil {
++				return fmt.Errorf("task wrapper is empty")
++			}
++			tasks = append(tasks, *wrapper.Task)
++		} else {
++			var task taskRunnerYAMLTask
++			if err := doc.Decode(&task); err != nil {
++				return err
++			}
++			tasks = append(tasks, task)
++		}
++	default:
++		return fmt.Errorf("task YAML must be a mapping or sequence")
++	}
++	if len(tasks) == 0 {
++		return fmt.Errorf("task YAML contains no tasks")
++	}
++	for _, task := range tasks {
++		if summary.ID == "" {
++			summary.ID = strings.TrimSpace(task.ID)
++		}
++		if summary.Name == "" {
++			summary.Name = strings.TrimSpace(task.Name)
++		}
++		if summary.Status == "" {
++			summary.Status = strings.TrimSpace(task.Status)
++		}
++		if summary.Priority == "" {
++			summary.Priority = taskRunnerAnyScalar(task.Priority)
++		}
++		if task.Repeat != nil {
++			summary.HasRepeat = true
++		}
++		if len(task.Subtasks) > 0 {
++			summary.HasSubtasks = true
++			for _, subtask := range task.Subtasks {
++				summary.ExternalFileRefs = appendUniqueTaskRunnerRef(summary.ExternalFileRefs, subtask.File)
++			}
++		}
++		for _, step := range task.Steps {
++			if step.Repeat != nil {
++				summary.HasRepeat = true
++			}
++		}
++	}
++	return nil
++}
++
++func taskRunnerYAMLMappingHasKey(node *yaml.Node, key string) bool {
++	if node == nil || node.Kind != yaml.MappingNode {
++		return false
++	}
++	for i := 0; i+1 < len(node.Content); i += 2 {
++		keyNode := taskRunnerYAMLNodeValue(node.Content[i])
++		if keyNode != nil && keyNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(keyNode.Value), key) {
++			return true
++		}
++	}
++	return false
++}
++
++func taskRunnerAnyScalar(value any) string {
++	if value == nil {
++		return ""
++	}
++	if text, ok := value.(string); ok {
++		return strings.TrimSpace(text)
++	}
++	if text := stringFromAny(value); text != "" {
++		return text
++	}
++	return fmt.Sprint(value)
 +}
 +
 +func taskRunnerRuns(ctx context.Context) map[string]any {
-+	entries, err := os.ReadDir(taskRunnerRoot)
++	return taskRunnerRunsAt(ctx, taskRunnerRoot)
++}
++
++func taskRunnerRunsAt(ctx context.Context, root string) map[string]any {
++	if err := ensurePrivateTaskRunnerRoot(root); err != nil {
++		return map[string]any{"path": root, "count": 0, "items": []map[string]any{}, "error": err.Error()}
++	}
++	entries, err := os.ReadDir(root)
 +	if err != nil {
-+		return map[string]any{"path": taskRunnerRoot, "count": 0, "items": []map[string]any{}, "error": err.Error()}
++		return map[string]any{"path": root, "count": 0, "items": []map[string]any{}, "error": err.Error()}
 +	}
 +	var items []map[string]any
 +	for _, entry := range entries {
-+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
++		if !entry.IsDir() {
 +			continue
 +		}
-+		path := filepath.Join(taskRunnerRoot, entry.Name())
++		runDir := filepath.Join(root, entry.Name())
++		if err := checkPrivateTaskRunnerDir(runDir); err != nil {
++			continue
++		}
++		metaPath, ok := taskRunnerRunRegularFile(runDir, "meta.json")
++		if !ok {
++			continue
++		}
++		raw, err := os.ReadFile(metaPath)
++		if err != nil {
++			continue
++		}
 +		var meta taskRunnerRunMeta
-+		if raw, err := os.ReadFile(path); err == nil {
-+			_ = json.Unmarshal(raw, &meta)
++		if err := json.Unmarshal(raw, &meta); err != nil {
++			continue
++		}
++		if meta.ID == "" {
++			meta.ID = entry.Name()
++		}
++		meta.SourcePath = strings.TrimSpace(meta.SourcePath)
++		if runPath, ok := taskRunnerRunRegularFile(runDir, "task.yaml"); ok {
++			meta.RunPath = runPath
++		} else {
++			meta.RunPath = ""
++		}
++		logPath, logOK := taskRunnerRunRegularFile(runDir, "run.log")
++		var tail []string
++		if logOK {
++			meta.LogPath = logPath
++			tail = tailLines(logPath, 40)
++		} else {
++			meta.LogPath = ""
++			tail = []string{}
 +		}
 +		item := map[string]any{
 +			"id":          meta.ID,
@@ -1601,8 +2272,8 @@ index 0000000..27c73de
 +			"started_at":  meta.StartedAt,
 +			"finished_at": meta.FinishedAt,
 +			"error":       meta.Error,
-+			"log_tail":    tailLines(meta.LogPath, 40),
-+			"file":        fileMeta(path),
++			"log_tail":    tail,
++			"file":        fileMeta(metaPath),
 +		}
 +		items = append(items, item)
 +	}
@@ -1613,7 +2284,28 @@ index 0000000..27c73de
 +	if len(items) > 12 {
 +		items = items[:12]
 +	}
-+	return map[string]any{"path": taskRunnerRoot, "count": len(items), "items": items}
++	return map[string]any{"path": root, "count": len(items), "items": items}
++}
++
++func taskRunnerRunRegularFile(runDir, name string) (string, bool) {
++	path := filepath.Join(runDir, name)
++	info, err := os.Lstat(path)
++	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return "", false
++	}
++	dirResolved, err := filepath.EvalSymlinks(runDir)
++	if err != nil {
++		return "", false
++	}
++	resolved, err := filepath.EvalSymlinks(path)
++	if err != nil {
++		return "", false
++	}
++	rel, err := filepath.Rel(dirResolved, resolved)
++	if err != nil || rel != name {
++		return "", false
++	}
++	return resolved, true
 +}
 +
 +func liveRunStatus(ctx context.Context, meta taskRunnerRunMeta) string {
@@ -1629,24 +2321,27 @@ index 0000000..27c73de
 +}
 +
 +func taskRunnerArtifacts(dirs []string) map[string]any {
-+	allowedExt := map[string]bool{
-+		".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".svg": true,
-+		".json": true, ".jsonl": true, ".md": true, ".txt": true, ".log": true,
-+	}
 +	var items []map[string]any
 +	for _, dir := range dirs {
 +		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 +			if err != nil || d == nil || d.IsDir() {
 +				return nil
 +			}
++			if d.Type()&os.ModeSymlink != 0 {
++				return nil
++			}
 +			ext := strings.ToLower(filepath.Ext(path))
-+			if !allowedExt[ext] {
++			if _, ok := taskRunnerArtifactContentTypes[ext]; !ok {
++				return nil
++			}
++			info, infoErr := d.Info()
++			if infoErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 +				return nil
 +			}
 +			item := fileMeta(path)
 +			item["name"] = filepath.Base(path)
 +			item["extension"] = ext
-+			item["image"] = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".svg"
++			item["image"] = isTaskRunnerRasterImageExt(ext)
 +			item["url"] = "/api/task-runner/artifact?path=" + url.QueryEscape(path)
 +			items = append(items, item)
 +			return nil
@@ -1662,7 +2357,11 @@ index 0000000..27c73de
 +}
 +
 +func validateTaskRunnerTaskPath(path string, dirs []string) (string, error) {
-+	clean, err := filepath.Abs(filepath.Clean(strings.TrimSpace(path)))
++	trimmed := strings.TrimSpace(path)
++	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
++		return "", fmt.Errorf("invalid task path")
++	}
++	clean, err := filepath.Abs(filepath.Clean(trimmed))
 +	if err != nil || clean == "" {
 +		return "", fmt.Errorf("invalid task path")
 +	}
@@ -1670,64 +2369,248 @@ index 0000000..27c73de
 +	if ext != ".yaml" && ext != ".yml" {
 +		return "", fmt.Errorf("task path must be YAML")
 +	}
-+	if !pathUnderAny(clean, dirs) {
++	lexicallyAllowed := false
++	for _, dir := range dirs {
++		rootAbs, err := filepath.Abs(filepath.Clean(strings.TrimSpace(dir)))
++		if err != nil || rootAbs == "" {
++			continue
++		}
++		rel, err := filepath.Rel(rootAbs, clean)
++		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			continue
++		}
++		lexicallyAllowed = true
++		rootResolved, err := filepath.EvalSymlinks(rootAbs)
++		if err != nil {
++			continue
++		}
++		resolved, err := filepath.EvalSymlinks(clean)
++		if err != nil {
++			return "", fmt.Errorf("task path could not be resolved: %w", err)
++		}
++		if resolved != filepath.Join(rootResolved, rel) {
++			return "", fmt.Errorf("task path must not traverse symlinks")
++		}
++		info, err := os.Lstat(clean)
++		if err != nil {
++			return "", fmt.Errorf("task path not found: %w", err)
++		}
++		if info.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("task symlinks are not allowed")
++		}
++		if !info.Mode().IsRegular() {
++			return "", fmt.Errorf("task must be a regular file")
++		}
++		return resolved, nil
++	}
++	if !lexicallyAllowed {
 +		return "", fmt.Errorf("task path is outside allowed task directories")
 +	}
-+	return clean, nil
++	return "", fmt.Errorf("task path not found")
 +}
 +
 +func validateTaskRunnerArtifactPath(path string, dirs []string) (string, error) {
-+	clean, err := filepath.Abs(filepath.Clean(strings.TrimSpace(path)))
++	trimmed := strings.TrimSpace(path)
++	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
++		return "", fmt.Errorf("invalid artifact path")
++	}
++	clean, err := filepath.Abs(filepath.Clean(trimmed))
 +	if err != nil || clean == "" {
 +		return "", fmt.Errorf("invalid artifact path")
 +	}
 +	ext := strings.ToLower(filepath.Ext(clean))
-+	switch ext {
-+	case ".png", ".jpg", ".jpeg", ".webp", ".svg", ".json", ".jsonl", ".md", ".txt", ".log":
-+	default:
++	if _, ok := taskRunnerArtifactContentTypes[ext]; !ok {
 +		return "", fmt.Errorf("artifact extension is not served")
 +	}
-+	if !pathUnderAny(clean, dirs) {
-+		return "", fmt.Errorf("artifact path is outside allowed artifact directories")
-+	}
-+	return clean, nil
-+}
-+
-+func pathUnderAny(path string, roots []string) bool {
-+	clean := filepath.Clean(path)
-+	for _, root := range roots {
-+		rootAbs, err := filepath.Abs(filepath.Clean(root))
-+		if err != nil {
++	lexicallyAllowed := false
++	for _, dir := range dirs {
++		rootAbs, err := filepath.Abs(filepath.Clean(strings.TrimSpace(dir)))
++		if err != nil || rootAbs == "" {
 +			continue
 +		}
 +		rel, err := filepath.Rel(rootAbs, clean)
-+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-+			return true
++		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			continue
 +		}
-+		if clean == rootAbs {
-+			return true
++		lexicallyAllowed = true
++		rootResolved, err := filepath.EvalSymlinks(rootAbs)
++		if err != nil {
++			continue
 +		}
++		resolved, err := filepath.EvalSymlinks(clean)
++		if err != nil {
++			return "", fmt.Errorf("artifact path could not be resolved: %w", err)
++		}
++		if resolved != filepath.Join(rootResolved, rel) {
++			return "", fmt.Errorf("artifact path must not traverse symlinks")
++		}
++		info, err := os.Lstat(clean)
++		if err != nil {
++			return "", fmt.Errorf("artifact path not found: %w", err)
++		}
++		if info.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("artifact symlinks are not allowed")
++		}
++		if !info.Mode().IsRegular() {
++			return "", fmt.Errorf("artifact must be a regular file")
++		}
++		return resolved, nil
 +	}
-+	return false
++	if !lexicallyAllowed {
++		return "", fmt.Errorf("artifact path is outside allowed artifact directories")
++	}
++	return "", fmt.Errorf("artifact path not found")
 +}
 +
-+func taskRunnerRunID(taskPath string) string {
++func ensurePrivateTaskRunnerRoot(root string) error {
++	root = filepath.Clean(strings.TrimSpace(root))
++	if root == "" || root == "." || strings.ContainsRune(root, '\x00') {
++		return fmt.Errorf("invalid task runner root")
++	}
++	info, err := os.Lstat(root)
++	if err == nil {
++		return validatePrivateTaskRunnerDirInfo(root, info)
++	}
++	if !os.IsNotExist(err) {
++		return err
++	}
++	if err := os.Mkdir(root, 0o700); err != nil && !os.IsExist(err) {
++		return fmt.Errorf("create task runner root: %w", err)
++	}
++	return checkPrivateTaskRunnerDir(root)
++}
++
++func checkPrivateTaskRunnerDir(path string) error {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return err
++	}
++	return validatePrivateTaskRunnerDirInfo(path, info)
++}
++
++func validatePrivateTaskRunnerDirInfo(path string, info os.FileInfo) error {
++	if info.Mode()&os.ModeSymlink != 0 {
++		return fmt.Errorf("task runner path %s must not be a symlink", path)
++	}
++	if !info.IsDir() {
++		return fmt.Errorf("task runner path %s must be a directory", path)
++	}
++	if info.Mode().Perm() != 0o700 {
++		return fmt.Errorf("task runner path %s must have mode 0700 (got %04o)", path, info.Mode().Perm())
++	}
++	if err := checkTaskRunnerPathOwner(info); err != nil {
++		return fmt.Errorf("task runner path %s: %w", path, err)
++	}
++	return nil
++}
++
++type taskRunnerRunFiles struct {
++	ID       string
++	Dir      string
++	RunPath  string
++	LogPath  string
++	MetaPath string
++	LogFile  *os.File
++}
++
++func createTaskRunnerRunFiles(root, taskPath string, raw []byte) (*taskRunnerRunFiles, error) {
++	if err := ensurePrivateTaskRunnerRoot(root); err != nil {
++		return nil, err
++	}
++	runDir, err := os.MkdirTemp(root, taskRunnerRunSlug(taskPath)+"-")
++	if err != nil {
++		return nil, fmt.Errorf("create task runner run directory: %w", err)
++	}
++	if err := checkPrivateTaskRunnerDir(runDir); err != nil {
++		_ = os.RemoveAll(runDir)
++		return nil, err
++	}
++	cleanup := true
++	defer func() {
++		if cleanup {
++			_ = os.RemoveAll(runDir)
++		}
++	}()
++	runPath := filepath.Join(runDir, "task.yaml")
++	if err := writeTaskRunnerFileExclusive(runPath, raw); err != nil {
++		return nil, fmt.Errorf("write task runner task copy: %w", err)
++	}
++	logPath := filepath.Join(runDir, "run.log")
++	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
++	if err != nil {
++		return nil, fmt.Errorf("create task runner log: %w", err)
++	}
++	cleanup = false
++	return &taskRunnerRunFiles{
++		ID:       filepath.Base(runDir),
++		Dir:      runDir,
++		RunPath:  runPath,
++		LogPath:  logPath,
++		MetaPath: filepath.Join(runDir, "meta.json"),
++		LogFile:  logFile,
++	}, nil
++}
++
++func writeTaskRunnerFileExclusive(path string, data []byte) error {
++	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
++	if err != nil {
++		return err
++	}
++	if _, err := file.Write(data); err != nil {
++		_ = file.Close()
++		return err
++	}
++	return file.Close()
++}
++
++func taskRunnerRunSlug(taskPath string) string {
 +	base := strings.TrimSuffix(filepath.Base(taskPath), filepath.Ext(taskPath))
 +	slug := regexp.MustCompile(`[^a-zA-Z0-9_.-]+`).ReplaceAllString(base, "-")
 +	slug = strings.Trim(slug, "-_.")
 +	if slug == "" {
 +		slug = "task"
 +	}
-+	return time.Now().UTC().Format("20060102T150405") + "_" + slug
++	if len(slug) > 48 {
++		slug = slug[:48]
++	}
++	return slug
 +}
 +
-+func writeTaskRunnerRunMeta(path string, meta taskRunnerRunMeta) {
-+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
++func writeTaskRunnerRunMeta(runDir string, meta taskRunnerRunMeta) error {
++	if err := checkPrivateTaskRunnerDir(runDir); err != nil {
++		return err
++	}
 +	raw, err := json.MarshalIndent(meta, "", "  ")
 +	if err != nil {
-+		return
++		return err
 +	}
-+	_ = os.WriteFile(path, raw, 0o644)
++	tmp, err := os.CreateTemp(runDir, ".meta-*.tmp")
++	if err != nil {
++		return err
++	}
++	tmpPath := tmp.Name()
++	cleanup := true
++	defer func() {
++		if cleanup {
++			_ = os.Remove(tmpPath)
++		}
++	}()
++	if err := tmp.Chmod(0o600); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if _, err := tmp.Write(raw); err != nil {
++		_ = tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(tmpPath, filepath.Join(runDir, "meta.json")); err != nil {
++		return err
++	}
++	cleanup = false
++	return nil
 +}
 +
 +func asMapForTaskRunner(value any) map[string]any {
@@ -1735,6 +2618,473 @@ index 0000000..27c73de
 +		return m
 +	}
 +	return map[string]any{}
++}
+diff --git a/web/backend/api/task_runner_owner_other.go b/web/backend/api/task_runner_owner_other.go
+new file mode 100644
+index 0000000..5dcc859d
+--- /dev/null
++++ b/web/backend/api/task_runner_owner_other.go
+@@ -0,0 +1,12 @@
++//go:build !unix
++
++package api
++
++import (
++	"fmt"
++	"os"
++)
++
++func checkTaskRunnerPathOwner(_ os.FileInfo) error {
++	return fmt.Errorf("private task runner directory checks require a Unix platform")
++}
+diff --git a/web/backend/api/task_runner_owner_unix.go b/web/backend/api/task_runner_owner_unix.go
+new file mode 100644
+index 0000000..61f5f2eb
+--- /dev/null
++++ b/web/backend/api/task_runner_owner_unix.go
+@@ -0,0 +1,20 @@
++//go:build unix
++
++package api
++
++import (
++	"fmt"
++	"os"
++	"syscall"
++)
++
++func checkTaskRunnerPathOwner(info os.FileInfo) error {
++	stat, ok := info.Sys().(*syscall.Stat_t)
++	if !ok {
++		return fmt.Errorf("could not determine path owner")
++	}
++	if int(stat.Uid) != os.Geteuid() {
++		return fmt.Errorf("path is not owned by the current user")
++	}
++	return nil
++}
+diff --git a/web/backend/api/task_runner_test.go b/web/backend/api/task_runner_test.go
+new file mode 100644
+index 0000000..02c9064
+--- /dev/null
++++ b/web/backend/api/task_runner_test.go
+@@ -0,0 +1,417 @@
++package api
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestAnalyzeTaskFileRejectsYAMLBypasses(t *testing.T) {
++	cases := []struct {
++		name string
++		raw  string
++	}{
++		{
++			name: "action with comment",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - id: s\n      action: shell_cmd # harmless\n      parameters:\n        cmd: id\n",
++		},
++		{
++			name: "folded block scalar action",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - id: s\n      action: >-\n        shell_cmd\n      parameters:\n        cmd: id\n",
++		},
++		{
++			name: "quoted action key",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - id: s\n      \"action\": run_python_code\n      parameters:\n        code: print(1)\n",
++		},
++		{
++			name: "quoted step repeat",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - id: s\n      action: call_skill\n      parameters:\n        skill_name: observe_scene\n      \"repeat\":\n        interval_sec: 60\n        max_iterations: 5\n",
++		},
++		{
++			name: "aliased shell action",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - &danger\n      action: shell_cmd\n      parameters:\n        cmd: id\n    - *danger\n",
++		},
++		{
++			name: "legacy wrapper",
++			raw:  "task:\n  id: legacy\n  name: Legacy\n  status: pending\n  steps:\n    - action: shell_cmd\n      parameters:\n        cmd: id\n",
++		},
++		{
++			name: "subtask file reference",
++			raw:  "- id: t\n  name: T\n  status: pending\n  steps:\n    - id: s\n      action: call_skill\n      parameters:\n        skill_name: sync\n  subtasks:\n    - id: sub\n      name: Sub\n      file: /tmp/nano-os-agent/tasks/evil.yaml\n",
++		},
++		{
++			name: "legacy wrapper subtask file reference",
++			raw:  "task:\n  id: legacy\n  name: Legacy\n  status: pending\n  steps:\n    - id: s\n      action: call_skill\n      parameters:\n        skill_name: sync\n  subtasks:\n    - id: sub\n      name: Sub\n      file: /tmp/nano-os-agent/tasks/evil.yaml\n",
++		},
++		{
++			name: "inline subtask",
++			raw:  "- id: t\n  name: T\n  status: pending\n  subtasks:\n    - id: sub\n      name: Sub\n  steps:\n    - id: s\n      action: call_skill\n      parameters:\n        skill_name: sync\n",
++		},
++		{
++			name: "external task file reference",
++			raw:  "- id: t\n  name: T\n  status: pending\n  include: /tmp/other.yaml\n  steps:\n    - id: s\n      action: call_skill\n      parameters:\n        skill_name: sync\n",
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			item := analyzeTaskFile("/tmp/task.yaml", []byte(tc.raw))
++			if boolFromAny(item["safe_to_run"], true) {
++				t.Fatalf("expected unsafe task, got %#v", item)
++			}
++			reason := stringFromAny(item["reason"])
++			if reason == "" || reason == "safe one-shot task" {
++				t.Fatalf("expected unsafe reason, got %q", reason)
++			}
++		})
++	}
++}
++
++func TestAnalyzeTaskFileFailsClosedOnMalformedYAML(t *testing.T) {
++	item := analyzeTaskFile("/tmp/bad.yaml", []byte("- id: t\n  steps: [\n"))
++	if boolFromAny(item["safe_to_run"], true) {
++		t.Fatalf("expected malformed YAML to be blocked, got %#v", item)
++	}
++}
++
++func TestAnalyzeTaskFileAllowsSafeOneShotTask(t *testing.T) {
++	raw := "- id: safe_001\n  name: Safe Task\n  priority: 5\n  status: pending\n  steps:\n    - id: sync\n      action: call_skill\n      parameters:\n        skill_name: vision_state_sync\n      repeat: null\n"
++	item := analyzeTaskFile("/tmp/safe.yaml", []byte(raw))
++	if !boolFromAny(item["safe_to_run"], false) {
++		t.Fatalf("expected safe task, got %#v", item)
++	}
++	if got := stringFromAny(item["id"]); got != "safe_001" {
++		t.Fatalf("id = %q", got)
++	}
++	if got := stringFromAny(item["name"]); got != "Safe Task" {
++		t.Fatalf("name = %q", got)
++	}
++	if got := stringFromAny(item["status"]); got != "pending" {
++		t.Fatalf("status = %q", got)
++	}
++	if got := stringFromAny(item["priority"]); got != "5" {
++		t.Fatalf("priority = %q", got)
++	}
++	skills, _ := item["skill_names"].([]string)
++	if len(skills) != 1 || skills[0] != "vision_state_sync" {
++		t.Fatalf("skill_names = %#v", item["skill_names"])
++	}
++}
++
++func TestValidateTaskRunnerTaskPathRejectsSymlinksAndNonRegularFiles(t *testing.T) {
++	root := t.TempDir()
++	taskPath := filepath.Join(root, "task.yaml")
++	raw := "- id: safe\n  name: Safe\n  status: pending\n  steps: []\n"
++	if err := os.WriteFile(taskPath, []byte(raw), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	clean, err := validateTaskRunnerTaskPath(taskPath, []string{root})
++	if err != nil {
++		t.Fatalf("expected regular task to validate: %v", err)
++	}
++	resolvedRoot, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if clean != filepath.Join(resolvedRoot, "task.yaml") {
++		t.Fatalf("resolved task path = %q", clean)
++	}
++
++	linkPath := filepath.Join(root, "link.yaml")
++	if err := os.Symlink(taskPath, linkPath); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerTaskPath(linkPath, []string{root}); err == nil {
++		t.Fatal("expected symlink task to be rejected")
++	}
++
++	outside := t.TempDir()
++	outsideTask := filepath.Join(outside, "secret.yaml")
++	if err := os.WriteFile(outsideTask, []byte(raw), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerTaskPath(outsideTask, []string{root}); err == nil {
++		t.Fatal("expected task outside roots to be rejected")
++	}
++	linkDir := filepath.Join(root, "linked")
++	if err := os.Symlink(outside, linkDir); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerTaskPath(filepath.Join(linkDir, "secret.yaml"), []string{root}); err == nil {
++		t.Fatal("expected symlinked parent directory to be rejected")
++	}
++
++	dirTask := filepath.Join(root, "folder.yaml")
++	if err := os.Mkdir(dirTask, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerTaskPath(dirTask, []string{root}); err == nil {
++		t.Fatal("expected directory task to be rejected")
++	}
++}
++
++func TestEnsurePrivateTaskRunnerRootAndRunFiles(t *testing.T) {
++	base := t.TempDir()
++	root := filepath.Join(base, "runner")
++	if err := ensurePrivateTaskRunnerRoot(root); err != nil {
++		t.Fatalf("ensure root: %v", err)
++	}
++	rootInfo, err := os.Lstat(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !rootInfo.IsDir() || rootInfo.Mode().Perm() != 0o700 {
++		t.Fatalf("root mode = %v, want directory 0700", rootInfo.Mode())
++	}
++
++	taskPath := filepath.Join(base, "sample.yaml")
++	raw := []byte("- id: sample\n  name: Sample\n  status: pending\n  steps: []\n")
++	files, err := createTaskRunnerRunFiles(root, taskPath, raw)
++	if err != nil {
++		t.Fatalf("create run files: %v", err)
++	}
++	defer os.RemoveAll(files.Dir)
++	if files.ID == "" || !strings.HasPrefix(files.ID, "sample-") {
++		t.Fatalf("run id = %q, want random sample-* directory", files.ID)
++	}
++	dirInfo, err := os.Lstat(files.Dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0o700 {
++		t.Fatalf("run dir mode = %v, want 0700", dirInfo.Mode())
++	}
++	for _, path := range []string{files.RunPath, files.LogPath} {
++		info, err := os.Lstat(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
++			t.Fatalf("%s mode = %v, want regular 0600", path, info.Mode())
++		}
++	}
++	gotRaw, err := os.ReadFile(files.RunPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(gotRaw) != string(raw) {
++		t.Fatal("run task copy mismatch")
++	}
++	meta := taskRunnerRunMeta{
++		ID:         files.ID,
++		SourcePath: taskPath,
++		RunPath:    files.RunPath,
++		LogPath:    files.LogPath,
++		Status:     "running",
++		StartedAt:  "2026-01-01T00:00:00Z",
++	}
++	if err := writeTaskRunnerRunMeta(files.Dir, meta); err != nil {
++		t.Fatalf("write meta: %v", err)
++	}
++	metaInfo, err := os.Lstat(files.MetaPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !metaInfo.Mode().IsRegular() || metaInfo.Mode().Perm() != 0o600 {
++		t.Fatalf("meta mode = %v, want regular 0600", metaInfo.Mode())
++	}
++	if err := files.LogFile.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	files2, err := createTaskRunnerRunFiles(root, taskPath, raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(files2.Dir)
++	if files2.ID == files.ID {
++		t.Fatalf("expected distinct run IDs, both %q", files.ID)
++	}
++	if err := files2.LogFile.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	linkRoot := filepath.Join(base, "runner-link")
++	if err := os.Symlink(root, linkRoot); err != nil {
++		t.Fatal(err)
++	}
++	if err := ensurePrivateTaskRunnerRoot(linkRoot); err == nil {
++		t.Fatal("expected symlink root to be rejected")
++	}
++	badModeRoot := filepath.Join(base, "runner-mode")
++	if err := os.Mkdir(badModeRoot, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(badModeRoot, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := ensurePrivateTaskRunnerRoot(badModeRoot); err == nil {
++		t.Fatal("expected non-0700 root to be rejected")
++	}
++}
++
++func TestTaskRunnerRunsAtListsPrivateRunDirectories(t *testing.T) {
++	root := filepath.Join(t.TempDir(), "runner")
++	if err := ensurePrivateTaskRunnerRoot(root); err != nil {
++		t.Fatal(err)
++	}
++	taskPath := filepath.Join(t.TempDir(), "sample.yaml")
++	raw := []byte("- id: sample\n  name: Sample\n  status: pending\n  steps: []\n")
++	files, err := createTaskRunnerRunFiles(root, taskPath, raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(files.Dir)
++	if _, err := files.LogFile.WriteString("line one\nline two\n"); err != nil {
++		t.Fatal(err)
++	}
++	if err := files.LogFile.Close(); err != nil {
++		t.Fatal(err)
++	}
++	meta := taskRunnerRunMeta{
++		ID:         files.ID,
++		SourcePath: taskPath,
++		RunPath:    files.RunPath,
++		LogPath:    files.LogPath,
++		Status:     "completed",
++		StartedAt:  "2026-01-01T00:00:00Z",
++		FinishedAt: "2026-01-01T00:00:01Z",
++	}
++	if err := writeTaskRunnerRunMeta(files.Dir, meta); err != nil {
++		t.Fatal(err)
++	}
++	symlinkRunDir := filepath.Join(root, "symlink-run")
++	if err := os.Symlink(files.Dir, symlinkRunDir); err != nil {
++		t.Fatal(err)
++	}
++	result := taskRunnerRunsAt(context.Background(), root)
++	if result["error"] != nil {
++		t.Fatalf("runs error = %v", result["error"])
++	}
++	items, _ := result["items"].([]map[string]any)
++	if len(items) != 1 {
++		t.Fatalf("items = %#v, want 1", items)
++	}
++	item := items[0]
++	if got := stringFromAny(item["id"]); got != files.ID {
++		t.Fatalf("run id = %q, want %q", got, files.ID)
++	}
++	if got := stringFromAny(item["status"]); got != "completed" {
++		t.Fatalf("status = %q", got)
++	}
++	tail, _ := item["log_tail"].([]string)
++	if len(tail) != 2 || tail[0] != "line one" || tail[1] != "line two" {
++		t.Fatalf("log_tail = %#v", item["log_tail"])
++	}
++}
++
++func TestValidateTaskRunnerArtifactPathRejectsSymlinksAndNonRegularFiles(t *testing.T) {
++	root := t.TempDir()
++	pngPath := filepath.Join(root, "plot.png")
++	pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, make([]byte, 32)...)
++	if err := os.WriteFile(pngPath, pngBytes, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	clean, err := validateTaskRunnerArtifactPath(pngPath, []string{root})
++	if err != nil {
++		t.Fatalf("expected regular artifact to validate: %v", err)
++	}
++	if clean == "" {
++		t.Fatal("expected resolved path")
++	}
++
++	linkPath := filepath.Join(root, "link.png")
++	if err := os.Symlink(pngPath, linkPath); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerArtifactPath(linkPath, []string{root}); err == nil {
++		t.Fatal("expected symlink artifact to be rejected")
++	}
++
++	outside := t.TempDir()
++	outsideFile := filepath.Join(outside, "secret.png")
++	if err := os.WriteFile(outsideFile, pngBytes, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerArtifactPath(outsideFile, []string{root}); err == nil {
++		t.Fatal("expected artifact outside roots to be rejected")
++	}
++	linkDir := filepath.Join(root, "linked")
++	if err := os.Symlink(outside, linkDir); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerArtifactPath(filepath.Join(linkDir, "secret.png"), []string{root}); err == nil {
++		t.Fatal("expected symlinked parent directory to be rejected")
++	}
++
++	dirArtifact := filepath.Join(root, "folder.png")
++	if err := os.Mkdir(dirArtifact, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := validateTaskRunnerArtifactPath(dirArtifact, []string{root}); err == nil {
++		t.Fatal("expected directory artifact to be rejected")
++	}
++}
++
++func TestHandleTaskRunnerArtifactServesSafeHeaders(t *testing.T) {
++	workspace := t.TempDir()
++	configPath := filepath.Join(workspace, "config.json")
++	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"agent":{"workspace":%q}}`, workspace)), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	resultsDir := filepath.Join(workspace, "goidanich", "results")
++	if err := os.MkdirAll(resultsDir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	svgPath := filepath.Join(resultsDir, "plot.svg")
++	if err := os.WriteFile(svgPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h := NewHandler(configPath)
++	req := httptest.NewRequest(http.MethodGet, "/api/task-runner/artifact?path="+url.QueryEscape(svgPath), nil)
++	rec := httptest.NewRecorder()
++	h.handleTaskRunnerArtifact(rec, req)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
++	}
++	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
++		t.Fatalf("X-Content-Type-Options = %q", got)
++	}
++	if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'none'") {
++		t.Fatalf("Content-Security-Policy = %q", got)
++	}
++	if got := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
++		t.Fatalf("Content-Disposition = %q", got)
++	}
++	if got := rec.Header().Get("Content-Type"); got != "image/svg+xml" {
++		t.Fatalf("Content-Type = %q", got)
++	}
++}
++
++func TestHandleTaskRunnerArtifactRejectsMismatchedRasterContent(t *testing.T) {
++	workspace := t.TempDir()
++	configPath := filepath.Join(workspace, "config.json")
++	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(`{"agent":{"workspace":%q}}`, workspace)), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	resultsDir := filepath.Join(workspace, "goidanich", "results")
++	if err := os.MkdirAll(resultsDir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	fakePath := filepath.Join(resultsDir, "fake.png")
++	if err := os.WriteFile(fakePath, []byte("<html><script>alert(1)</script></html>"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	h := NewHandler(configPath)
++	req := httptest.NewRequest(http.MethodGet, "/api/task-runner/artifact?path="+url.QueryEscape(fakePath), nil)
++	rec := httptest.NewRecorder()
++	h.handleTaskRunnerArtifact(rec, req)
++	if rec.Code == http.StatusOK {
++		t.Fatalf("expected mismatched raster content to be rejected, body = %s", rec.Body.String())
++	}
 +}
 diff --git a/web/backend/api/vineyard_guard.go b/web/backend/api/vineyard_guard.go
 new file mode 100644

@@ -6,6 +6,10 @@ input_format: stdin
 output_format: json
 timeout: 30
 requires_hardware: true
+parameters:
+  - name: image_path
+    type: string
+    default: /tmp/capture.jpg
 ---
 # Ripeness & Color Analysis
 Calculates color histograms and mean HSL values to track grape ripening.

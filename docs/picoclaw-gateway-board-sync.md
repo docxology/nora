@@ -79,7 +79,11 @@ cannot time out.
 
 ## Source Of Truth
 
-- Repo skills live in `skills/` for versioning and review.
+- Platform skills live in this repository's `skills/` for versioning and
+  review (`farmer_notify`, `observation_time`, `proactive_field_agent`,
+  `research_agent`, and the general hardware/research skills).
+- Application skills live in the Vineyard Guard application repository's
+  `board/skills/` folder, not in this repository.
 - Board canonical runtime skills live in `/root/nano-os-agent/skills/`.
 - PicoClaw discovers skills under `/root/.picoclaw/workspace/skills/`.
 - Do not maintain independent copied skills on the board. Use bind mounts from
@@ -92,38 +96,48 @@ The board init script is:
 /etc/init.d/S96picoclaw_skill_mounts
 ```
 
-It must run before the PicoClaw gateway. It bind-mounts the vineyard and
-farmer-facing skills, including:
+It must run before the PicoClaw gateway. It bind-mounts the platform and
+application skills installed on the board.
+
+Platform skills shipped in this repository:
+
+```text
+farmer_notify
+observation_time
+proactive_field_agent
+research_agent
+```
+
+Vineyard Guard application skills to bind from the application repository's
+`board/skills/` folder when installed:
 
 ```text
 daily_vineyard_briefing
 vineyard_disease_risk
 risk_alert_policy
 farmer_report_compose
-farmer_notify
 farmer_feedback_capture
-observation_time
 report_guard
 vineyard_guard_scheduler
 vineyard_model_explainer
 black_rot_risk
-proactive_field_agent
 ```
 
 Use underscore directory names on disk when the nano-os-agent skill directory
 already uses them. Inside each `SKILL.md`, `name:` must be hyphenated, for
 example `daily-vineyard-briefing`.
 
-## Vineyard Guard PicoClaw Patch
+## PicoClaw Source Patches
 
-The local source patch for the Vineyard Guard PicoClaw gateway runtime is:
+The current combined patch is
+`patches/sipeed-picoclaw-task-runner-tool-first.patch`. It supersedes the two
+historical patches below and already contains their hunks; use it for a fresh
+rebuild.
 
-```text
-patches/sipeed-picoclaw-structured-telegram.patch
-```
-
-It is intentionally small. Its purpose is to make Telegram and Pico channel
-turns tool-first for board/vineyard requests:
+The historical source patch for the Vineyard Guard PicoClaw gateway runtime is
+`patches/sipeed-picoclaw-structured-telegram.patch` (superseded). It is
+intentionally small. Its purpose is to make Telegram and Pico channel turns
+tool-first for board/vineyard requests:
 
 1. Force vineyard requests through the appropriate skill instead of session
    memory.
@@ -135,13 +149,8 @@ turns tool-first for board/vineyard requests:
 Do not replace this with broad application rewrites for the field board. The
 SG2002 board has limited RAM and should run stripped, static RISC-V binaries.
 
-The local source patch for the launcher runtime page is:
-
-```text
-patches/sipeed-picoclaw-runtime-dashboard.patch
-```
-
-It adds:
+The historical source patch for the launcher runtime page is
+`patches/sipeed-picoclaw-runtime-dashboard.patch` (superseded). It adds:
 
 - authenticated `GET /api/runtime/status`;
 - compatibility `GET /api/vineyard-guard/status`;
@@ -151,13 +160,8 @@ It adds:
   Goidanich checkout exists;
 - extension slots for future apps such as AdBlock.
 
-The local source patch for the tool-first gateway and Task Runner UI is:
-
-```text
-patches/sipeed-picoclaw-task-runner-tool-first.patch
-```
-
-It adds:
+The current combined source patch for the tool-first gateway and Task Runner UI
+is `patches/sipeed-picoclaw-task-runner-tool-first.patch`. It adds:
 
 - stricter board evidence requirements for chat and Telegram;
 - a finalization guard that refuses board/vineyard/hardware answers when no
@@ -200,19 +204,15 @@ git clone https://github.com/sipeed/picoclaw "$WORK"
 cd "$WORK"
 git checkout 49183d7e8daed0dba89ddbb6fcb60089401d9680
 git apply "$NORA/patches/sipeed-picoclaw-task-runner-tool-first.patch"
-git apply \
-  --include=pkg/commands/cmd_start.go \
-  --include=pkg/env.go \
-  --include=pkg/gateway/gateway.go \
-  "$NORA/patches/sipeed-picoclaw-structured-telegram.patch"
 ```
 
 The patch is tested against upstream commit
 `49183d7e8daed0dba89ddbb6fcb60089401d9680` (2026-07-23). The task-runner
 patch already contains the runtime dashboard and the agent-side
-structured-delivery changes. Apply only the three non-overlapping gateway
-files from the older structured Telegram patch; applying all three complete
-patches would duplicate hunks and fail.
+structured-delivery changes (and the structured-Telegram changes). Do not apply
+`sipeed-picoclaw-structured-telegram.patch` or
+`sipeed-picoclaw-runtime-dashboard.patch` afterwards: those are historical and
+superseded, and applying them would duplicate hunks and fail.
 
 Do not edit or downgrade upstream `go.mod`. Its pinned Go toolchain is part of
 the tested source. Use `GOTOOLCHAIN=auto` on the build host so Go downloads the

@@ -145,7 +145,12 @@ A material finding may carry the `deeper_analysis` option. That option uses the
 board's own time, so it is executed automatically before any notification: the
 same question is opened over a window four times wider at a slightly higher
 priority. The narrow conclusion and the wide one are stored separately, so a
-pattern that only appears at one scale stays visible as such.
+pattern that only appears at one scale stays visible as such. Each source kind
+is widened through its own cap (`limit` for SQLite, glob, skill and inline
+sources; `max_lines`/`max_bytes` for journals), including the `driver` and
+`response` sources of association questions. If a finding's evidence cannot be
+widened, accepting the option says so instead of silently repeating the same
+analysis.
 
 An adapter must remove `deeper_analysis` from farmer-facing choices. If no other
 option remains, it sends no question. An application may render a completed
@@ -167,8 +172,13 @@ Three guards keep it from becoming fortune-telling:
   and says so. Understanding is a legitimate place to stop.
 - **Unusual only.** The 95th percentile of the driver's own history, because a
   threshold crossed one day in five produces a warning that means nothing.
+- **Same signal only.** If the discovery selected a clock window (for example
+  night hours), the forecast carries that window into the driver series.
 - **In time only.** A projection whose day has already arrived is news about
-  the past; it is not reported as a warning.
+  the past; it is not reported as a warning. The same predicted day is one
+  warning: its timing bookkeeping (`days_ahead`, recent counts) does not count
+  as a changed finding, and its evidence-journal entry carries the predicted
+  day in its id.
 
 It is written as a projection of a relationship, never as a measurement of the
 thing predicted, and the open question it asks is whether the response actually
@@ -196,6 +206,11 @@ When `timed_association` or `lagged_association` finds a relationship, the
 engine opens a `confirm_association` question by itself. It fixes the two
 signals, the delay, the direction and the number of new pairs. Only
 observations recorded after the discovery count, and the test is decided once.
+The read is time-filtered from the discovery moment (SQLite by time predicate,
+journals by a byte-bounded window) instead of a fixed tail of rows, so subdaily
+sources can accumulate the required pairs. Daily confirmation excludes the
+current partial day, so a cycle shortly after midnight never decides on an
+incomplete final aggregate.
 
 - It holds: the confirmation is `resolved_local` and the notebook lists it.
 - It does not hold: the original findings become `refuted`, the question is
@@ -274,33 +289,46 @@ thresholds and the conditions worth testing.
   value `anomaly_z` (3) prediction-interval deviations from their mean.
 - `explain_difference` compares how often an outcome occurred on two sides over
   matched windows (`shift_years: -1` on a side selects the same span of the
-  previous year). It first checks each side's record: a side with incomplete
-  days makes the gap a likely artefact. `known_events` sources name things one
-  side includes and the other does not; any inside the window are stated next.
-  Then each declared condition is tested. If the second side carries
-  `counterfactuals[<condition>]`, a source of that side recomputed with the
-  first side's condition, the share of the gap the replay closes is the
-  condition's contribution. `counterfactuals["self"]` must reproduce the
-  side's own record or no replay is used. Without a replay the engine falls
-  back to same-day substitution, and refuses it when the condition is more
-  frequent on the side its declared `direction` works against, or when a rate
-  would rest on fewer than five days. With `breakdown: "month"` every month is
-  compared too, material months carry their own causes, and the finding is
-  material even when the months cancel over the whole window. `option_causes`
-  limits which causes are offered to a person.
+  previous year). Every calendar day of the compared window counts in coverage:
+  a day with no outcome row is a missing day, and a side below
+  `min_coverage` (default 0.8) yields `insufficient_data` rather than looking
+  complete. It first checks each side's record: a side with incomplete days
+  makes the gap a likely artefact. `known_events` sources name things one side
+  includes and the other does not; any inside the window are stated next. A
+  side may carry an independent `reference_outcome`: the engine compares it
+  day by day with the observed side, reports the share/count difference and
+  missed/extra days in `metrics.references`, and reports
+  `cause: "recomputation_mismatch"` when they disagree. Then each declared
+  condition is tested. If the second side carries `counterfactuals[<condition>]`,
+  a source of that side recomputed with the first side's condition, the share
+  of the gap the replay closes is the condition's contribution.
+  `counterfactuals["self"]` must reproduce the side's own record or no replay
+  is used. Without a replay the engine falls back to same-day substitution,
+  and refuses it when the condition is more frequent on the side its declared
+  `direction` works against, or when the target side's own rate would rest on
+  fewer than five days (the other side's outcomes are never pooled into it).
+  With `breakdown: "month"` every month is compared too, material months carry
+  their own causes, and the finding is material even when the months cancel
+  over the whole window. `option_causes` limits which causes are offered to a
+  person.
 - `daily_completeness` counts the distinct clock hours with a reading on each
-  day. A day stored while its source was still publishing keeps only its first
-  hours, and nothing downstream fails; this is how the board notices.
+  day. It reads the whole requested calendar window (time-filtered SQLite or a
+  byte-bounded journal window) instead of a fixed tail; if a read was
+  truncated, days before the earliest record actually read are reported as
+  unknown with `read_truncated: true`, never as empty. A day stored while its
+  source was still publishing keeps only its first hours, and nothing
+  downstream fails; this is how the board notices.
 
 A question whose params carry `recurring: true` stays open after a
 `not_material` or `resolved_local` answer and is re-run on its own
 `min_interval_seconds`. Standing studies are kept current this way, and
-`mode=study` returns their latest answers. A person's decision is recorded on
-the finding and does not close a recurring question. When a question's answer
-changes, its earlier open findings become `superseded`, so an adapter never
-delivers a conclusion the board has overturned. A pack question closed only
-because one cycle did not declare it is reopened when it is declared again,
-unless a person refused it.
+`mode=study` returns their latest answers. The built-in `coverage_gaps`
+register is recurring, so a gap that appears after an earlier quiet week is
+still reported. A person's decision is recorded on the finding and does not
+close a recurring question. When a question's answer changes, its earlier open
+findings become `superseded`, so an adapter never delivers a conclusion the
+board has overturned. A pack question closed only because one cycle did not
+declare it is reopened when it is declared again, unless a person refused it.
 
 ## Relationships nobody named
 
@@ -324,11 +352,20 @@ forecast/observation separation. A tested association is a candidate for a
 subsequent study, not proof of causation. Inspect its sample window and method
 with `mode=findings` before choosing the next experiment.
 
-For a deployment without application packs, pass `pack_dirs: []`. Run a cycle
-from the executor or the `deploy/nora-research.timer` service for recurring
-research. Installing this skill or starting the executor alone does not
-activate the template task. Local findings are available through `findings`;
-an application adapter supplies human interpretation and delivery.
+For a deployment without application packs, pass `pack_dirs: []`. A pack is
+trusted Python code imported at startup, so an explicit `pack_dirs` entry is
+restricted to the trusted pack roots (the sibling `skills` directory,
+`/opt/nora/packs`, the installed workspace skills directory, and any
+configured `NORA_PACK_DIRS`); canonicalized paths outside those roots and
+symlinked directories are refused with a pack error. Run a cycle from the
+executor or the `deploy/nora-research.timer` service for recurring research.
+Installing this skill or starting the executor alone does not activate the
+template task. Local findings are available through `findings`; an application
+adapter supplies human interpretation and delivery. All skill parameters
+(`state_dir`, `journal_dirs`, `evidence_journal`, `task_drafts_dir`, `params`)
+are trusted operator configuration: `task_drafts_dir` is confined to the
+state/drafts roots, and callers must not let untrusted chat or field input set
+them.
 
 Pair discovery is budgeted with `max_new_pairs` (default two per cycle). A pack
 normally exposes a database without declaring variables:
@@ -367,7 +404,11 @@ missing response merely to ask for a sensor.
 
 Table and column names are validated as identifiers, and a filter may only be a
 single `column = ?` comparison. A skill is named, never given as a path, and is
-resolved against the installed skill directories.
+resolved against the installed skill directories. Journal and inline records
+are stably ordered by timestamp after reading (untimed records remain at the
+end in file order), so index-based analyses do not depend on append order.
+Non-finite numbers (`NaN`, `Infinity`) are rejected on input and sanitized out
+of outputs; every stored and printed payload is strict JSON.
 
 Any source may carry a `refresh` source that runs first:
 
@@ -388,7 +429,8 @@ params. Reading a season of weather is a weekly job, not an hourly one.
 ## Writing a pack
 
 A pack is one `pack.py` in any directory listed in `pack_dirs` (by default the
-sibling skill directories, so installing a domain skill registers it):
+sibling skill directories, so installing a domain skill registers it; an
+explicit value must resolve inside a trusted pack root):
 
 ```python
 PACK = {
@@ -398,10 +440,14 @@ PACK = {
     "questions": declare_questions,             # optional
     "scanners": [scan_my_signals],              # optional
     "calibration_sources": calibration_sources, # optional, dict or callable
-    "evidence_paths": evidence_paths,           # optional: files whose mtime
-                                                # decides whether a cycle runs
+    "evidence_paths": evidence_paths,           # optional: extra files whose
+                                                # mtime decides whether a cycle runs
 }
 ```
+
+SQLite files named by catalogue sources, pack series or calibration sources
+are fingerprinted automatically alongside journals, pack code and this skill's
+code (including `run.py`), so appending rows wakes the next cycle.
 
 `analyses` values are callables taking one context dict and returning a finding.
 `questions` returns the questions the domain always cares about. A pack that
@@ -418,9 +464,17 @@ Flash is the scarcest resource on such a board, so a cycle that has nothing to
 do costs nothing:
 
 - before opening the database, the cycle fingerprints what it would read
-  (journal and pack file mtimes and sizes, plus the feedback count). If that
-  fingerprint is unchanged, it returns `status: skipped` having written
-  nothing at all;
+  (journal, SQLite database and pack file mtimes and sizes, skill code, plus
+  the feedback count). If that fingerprint is unchanged, it returns
+  `status: skipped` having written nothing at all;
+- discovery scanners stop at the scan deadline and at a bounded pair-check
+  budget, skip questions already known by fingerprint and never rewrite
+  closed rows;
+- `reportable` filters open, non-autonomous findings before applying `limit`,
+  so older reportable items are not hidden by newer answered ones;
+- an analysis policy counts distinct findings, not joined decision rows, so
+  repeated decisions on one finding neither inflate attempts nor demote an
+  analysis that produced an accepted material finding;
 - `idle_recheck_seconds` (default six hours) still forces an occasional run,
   because some conclusions depend on elapsed time — a source that stopped
   reporting looks healthier the less often you look;
@@ -428,7 +482,11 @@ do costs nothing:
   the same shape again;
 - a finding whose conclusion has not changed is neither updated nor appended
   to the evidence journal. A metric that only moves with the clock, such as
-  `seconds_since_last_record`, does not count as a change.
+  `seconds_since_last_record` or a forecast's `days_ahead`, does not count as
+  a change;
+- findings are stored with an idempotent upsert so concurrent cycles do not
+  abort on a duplicate fingerprint, and one failed investigation never aborts
+  the rest of a cycle.
 
 The effect: a board where nothing is happening performs no writes per cycle,
 and a repeated conclusion appears in the journal once rather than hourly.

@@ -49,6 +49,15 @@ parameters:
   - name: notify_threshold
     type: integer
     default: 70
+  - name: only_notified
+    type: boolean
+    default: false
+  - name: option_id
+    type: string
+  - name: observed_at
+    type: string
+  - name: leaf_wet
+    type: boolean
   - name: topic
     type: string
   - name: limit
@@ -121,7 +130,10 @@ If required disease state is absent or stale, create an internal
   farmer to read or compare papers.
 - `next_research`: return the oldest queued research request.
 - `ingest_research`: store externally collected, source-attributed results.
-- `next_proposal`: return the highest-priority pending proposal.
+- `next_proposal`: return the highest-priority pending proposal. With
+  `only_notified: true`, return only the most recently notified proposal
+  (`notified_at IS NOT NULL`, ordered by `notified_at DESC, id DESC`); never
+  return a never-notified pending proposal for reply routing.
 - `proposal_context`: resolve a `PF-<id>` or the single active field-check,
   operation-follow-up or weekly first-symptom proposal. Disease checks resolve
   to their configured field and exact alert disease(s). General-operation
@@ -131,7 +143,11 @@ If required disease state is absent or stale, create an internal
   If more than one field or disease is possible, return one localized
   clarification question instead of guessing.
 - `record_decision`: record farmer `accepted`, `rejected`, `deferred` or
-  `corrected` feedback for a proposal.
+  `corrected` feedback for a farmer-facing proposal in an open state. Closed
+  or internal proposals are rejected. Accepts an optional `observed_at` event
+  time for direct canopy observations and stores both `observed_at` and the
+  reply `recorded_at`; water/observation state is only completed after the
+  field database row and black-rot rerun succeed.
 - `draft_operation` / `record_operation`: structure and confirm general field
   operations such as pruning, mowing, soil work, irrigation, fertilization,
   cover-crop work or harvest. Treatments and disease inspections are redirected
@@ -206,11 +222,13 @@ at most once per six days from fresh observed `vineyard-season-climate`
 artifacts. It reports the climatic conditions experienced by named fields,
 month-to-month evolution, matched 30-day and prior-year comparisons when data
 coverage is adequate, and the berry measurements required to interpret actual
-ripening. It does not expose research-engine bookkeeping.
+ripening. Missing rain data is reported as unavailable rather than treated as
+zero rainfall. It does not expose research-engine bookkeeping.
 
-Outside the growing season `field_condition_result`, `leaf_wetness_research`
-and model investigations are not proposed, and a queued one that was never
-sent is closed with delivery status `out_of_season`. The season is the
+Outside the growing season `field_condition_result`, `leaf_wetness_research`,
+`field_check`, `scouting_evidence` and model investigations are not proposed,
+and a queued one that was never sent is closed with delivery status
+`out_of_season`. The season is the
 application's own (`season_gate.py` in the field repository); the board is in
 season while any field is. `{"mode":"season"}` reports the board's window
 and, under `fields`, each field's own; `lead_days` opens the board's window
@@ -368,6 +386,9 @@ week's whether answered or not.
 - Web snippets are candidate evidence, never agronomic truth.
 - A proposal may ask for scouting, records, a sensor, or expert review. It must
   never claim that a treatment was applied or order an automatic application.
+- `profile_clarification` and `scouting_evidence` proposals are deliverable at
+  the default notification threshold; accepted `raise_alert_threshold`
+  decisions persist per-field thresholds used by later signal evaluation.
 - Hardware is a last option inside a finished investigation, never the answer
   to an open question, never offered alone, and never repeated after a refusal.
 - Product selection, dose and treatment recording remain the two-step

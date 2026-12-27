@@ -35,6 +35,12 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "goidanich"
         self.state = self.root / "state"
+        env_patch = mock.patch.dict(os.environ, {
+            "NORA_STATE_DIR": str(self.state),
+            "PICOCLAW_OUTBOX": str(self.root / "outbox"),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.results = self.repo / "results"
         self.results.mkdir(parents=True)
         config = {
@@ -1107,7 +1113,8 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertEqual(stored["status"], "pending")
         self.assertIsNone(stored["delivered_at"])
         sender = MODULE.delivery_sender()
-        with mock.patch.object(sender, "call_telegram", return_value={"ok": True, "result": {"message_id": 1}}):
+        with mock.patch.dict(os.environ, {"PICOCLAW_OUTBOX": str(outbox)}), \
+                mock.patch.object(sender, "call_telegram", return_value={"ok": True, "result": {"message_id": 1}}):
             sender.send_payload_to_recipients(str(next(outbox.glob("*.json"))), "token", ["1"])
         stored = MODULE.proposal_by_id(connection, proposal["id"])
         self.assertEqual(stored["status"], "completed")
@@ -2182,6 +2189,422 @@ class ProactiveFieldAgentTest(unittest.TestCase):
             [{"kind": "below_all_earlier", "seasons": 1}], 1,
         )])["message"]
         self.assertNotIn("Outside the range", one)
+
+
+    def test_public_url_rejects_non_canonical_private_hosts(self):
+        for url in (
+            "http://2130706433/secret", "http://127.1/secret",
+            "http://localhost./x", "http://0/secret",
+            "http://127.0.0.1.nip.io/x", "http://[::1]/x",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(MODULE.public_url(url))
+        self.assertEqual(MODULE.public_url("https://example.org/ok"), "https://example.org/ok")
+
+    def test_malformed_config_and_json_artifacts_do_not_crash(self):
+        config_path = self.repo / "agent_config.yaml"
+        original_config = config_path.read_text(encoding="utf-8")
+        config_path.write_text("fields: [\n", encoding="utf-8")
+        self.assertEqual(MODULE.field_profiles(str(self.repo)), [])
+        config_path.write_text("[1, 2]\n", encoding="utf-8")
+        self.assertEqual(MODULE.field_profiles(str(self.repo)), [])
+        config_path.write_text(original_config, encoding="utf-8")
+        self.write_complete_states()
+        (self.results / "dashboard_state_downy_mildew_field_1.json").write_text(
+            "null", encoding="utf-8",
+        )
+        artifact = self.results / "season_climate_field_1_2026.json"
+        artifact.write_text("[]", encoding="utf-8")
+        connection = self.connection()
+        observations = MODULE.discover_states(
+            str(self.repo), MODULE.field_profiles(str(self.repo)),
+        )
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(
+            MODULE.latest_season_condition_reports(
+                str(self.repo), MODULE.field_profiles(str(self.repo)),
+            ), [],
+        )
+        connection.execute(
+            "INSERT INTO observations(field_id, kind, observed_at, effective_day, "
+            "source_type, source_ref, freshness, payload_json, fingerprint, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("field_1", "broken", "2026-06-01T00:00:00+00:00", "2026-06-01",
+             "test", "ref", "current", "{not-json", "fp-broken", "2026-06-01"),
+        )
+        connection.commit()
+        self.assertIsInstance(MODULE.latest_observations(connection, "field_1"), list)
+        status = MODULE.compact_status(connection, "field_1")
+        self.assertIn("observations", status)
+
+    def test_proposal_media_ignores_non_object_state_artifacts(self):
+        state_path = self.results / "dashboard_state_powdery_mildew_field_1.json"
+        proposal = {
+            "title": "Powdery alert",
+            "message": "powdery alert",
+            "evidence": [{
+                "disease": "powdery_mildew",
+                "source_ref": str(state_path),
+            }],
+        }
+        for content in ("[]", "null", "{bad"):
+            with self.subTest(content=content):
+                state_path.write_text(content, encoding="utf-8")
+                self.assertEqual(MODULE.proposal_media(proposal), [])
+        plot = self.results / "dashboard_latest_powdery_mildew_field_1.png"
+        plot.write_bytes(b"test-png")
+        state_path.write_text(json.dumps({"plot_path": str(plot)}), encoding="utf-8")
+        media = MODULE.proposal_media(proposal)
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["path"], str(plot))
+
+    def test_recent_daily_notification_cover_ignores_malformed_outbox_json(self):
+        proposal = {
+            "kind": "field_check",
+            "field_id": "field_1",
+            "title": "Powdery alert",
+            "message": "powdery alert",
+            "evidence": [{"alert_diseases": ["powdery_mildew"]}],
+        }
+        outbox = self.root / "cover-outbox"
+        outbox.mkdir()
+        for name, content in (
+            ("null.json", "null"),
+            ("list.json", "[]"),
+            ("broken.json", "{bad"),
+        ):
+            (outbox / name).write_text(content, encoding="utf-8")
+        self.assertIsNone(
+            MODULE.recent_daily_notification_cover(proposal, str(outbox)),
+        )
+        (outbox / "weird.json").write_text(json.dumps({
+            "status": "sent",
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "dispatch_role": "three_disease_daily_overview",
+            "alert_diseases": ["powdery_mildew"],
+            "alert_fields": {"field_1": True},
+        }), encoding="utf-8")
+        self.assertIsNone(
+            MODULE.recent_daily_notification_cover(proposal, str(outbox)),
+        )
+        valid = outbox / "daily.json"
+        valid.write_text(json.dumps({
+            "status": "sent",
+            "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "dispatch_role": "three_disease_daily_overview",
+            "alert_diseases": ["powdery_mildew"],
+            "alert_fields": ["field_1"],
+        }), encoding="utf-8")
+        self.assertEqual(
+            MODULE.recent_daily_notification_cover(proposal, str(outbox)),
+            str(valid),
+        )
+
+    def test_research_journal_and_zero_step_keep_are_not_nano_successes(self):
+        self.write_complete_states(powdery_risk=20.0, powdery_due=False)
+        nano_root = self.root / "nano-os-agent"
+        nano_root.mkdir()
+        entries = [
+            {
+                "id": 1, "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "task_id": "autonomous_research", "task_name": "field_1 analysis",
+                "metrics_after": {"entity": "field_1"}, "steps_run": 1,
+                "steps_passed": 0, "verdict": "insufficient", "summary": "insufficient",
+            },
+            {
+                "id": 2, "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "task_id": "zero_step_keep", "task_name": "Vineyard zero step check",
+                "metrics_after": {"field_id": "field_1"}, "steps_run": 0,
+                "steps_passed": 0, "verdict": "keep", "summary": "0/0",
+            },
+        ]
+        (nano_root / "experiments.jsonl").write_text(
+            "\n".join(json.dumps(item) for item in entries) + "\n", encoding="utf-8",
+        )
+        connection = self.connection()
+        result = MODULE.mode_observe(
+            connection, self.params(nano_root=str(nano_root)), create=True,
+        )
+        self.assertEqual(result["observations"]["nano_insights"], 0)
+        facts = connection.execute(
+            "SELECT predicate FROM facts WHERE status='observed_success'"
+        ).fetchall()
+        self.assertEqual(facts, [])
+        self.assertEqual(result["proposals"], [])
+
+    def test_generic_operation_path_redirects_treatments_and_unknown_types(self):
+        connection = self.connection()
+        MODULE.save_profiles(connection, MODULE.field_profiles(str(self.repo)))
+        for operation_type in ("treated", "detected_mildew", "grade_2", "follow_up_observation"):
+            if operation_type == "follow_up_observation":
+                continue
+            with self.subTest(operation_type=operation_type):
+                result = MODULE.mode_operation(connection, {
+                    "field": "field_1", "operation_type": operation_type,
+                    "occurred_at": dt.date.today().isoformat(), "confirmed": True,
+                })
+                self.assertEqual(result["status"], "redirect")
+        inferred = MODULE.mode_operation(connection, {
+            "field": "field_1", "raw_text": "I applied sulfur yesterday",
+            "occurred_at": dt.date.today().isoformat(), "confirmed": True,
+        })
+        self.assertEqual(inferred["status"], "redirect")
+        unknown = MODULE.mode_operation(connection, {
+            "field": "field_1", "operation_type": "magic_operation",
+            "occurred_at": dt.date.today().isoformat(), "confirmed": True,
+        })
+        self.assertEqual(unknown["status"], "error")
+        self.assertEqual(connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
+
+    def test_field_condition_missing_rain_is_not_a_drought_and_names_berry_measurements(self):
+        report = self.season_condition_report()
+        del report["preharvest_or_recent_30d"]["rain_total_mm"]
+        del report["preharvest_or_recent_30d"]["longest_dry_spell_days"]
+        rendered = MODULE.render_field_condition_result("ca", [report])
+        self.assertIn("No hi ha dada de pluja", rendered["message"])
+        self.assertNotIn("sequedat prolongada", rendered["message"])
+        self.assertIn("Brix", rendered["message"])
+        self.assertIn("acidesa titulable", rendered["message"])
+
+    def test_next_proposal_only_notified_uses_latest_notified(self):
+        connection = self.connection()
+        earlier = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "earlier", "target": "farmer",
+            "priority": 90, "title": "Earlier", "message": "Earlier",
+            "rationale": "fixture", "evidence": [],
+        })
+        later = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "later", "target": "farmer",
+            "priority": 72, "title": "Later", "message": "Later",
+            "rationale": "fixture", "evidence": [],
+        })
+        never = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "never", "target": "farmer",
+            "priority": 99, "title": "Never", "message": "Never",
+            "rationale": "fixture", "evidence": [],
+        })
+        connection.execute(
+            "UPDATE proposals SET notified_at='2026-06-01T10:00:00+00:00' WHERE id=?",
+            (earlier["id"],),
+        )
+        connection.execute(
+            "UPDATE proposals SET notified_at='2026-06-02T10:00:00+00:00' WHERE id=?",
+            (later["id"],),
+        )
+        connection.commit()
+        selected = MODULE.next_proposal(connection, only_notified=True)
+        self.assertEqual(selected["id"], later["id"])
+        self.assertNotEqual(selected["id"], never["id"])
+
+    def test_season_gate_blocks_field_check_and_scouting_out_of_season(self):
+        self.define_season()
+        self.write_complete_states()
+        connection = self.connection()
+        winter = MODULE.mode_observe(
+            connection, self.params(today="2026-12-24"), create=True,
+        )
+        self.assertFalse(winter["season"]["active"])
+        self.assertEqual(
+            [item for item in winter["proposals"] if item["kind"] == "field_check"], [],
+        )
+
+    def test_empty_disease_follow_up_does_not_close_disease_field_check(self):
+        self.write_complete_states()
+        connection = self.connection()
+        proposal = MODULE.mode_observe(connection, self.params(), create=True)["proposals"][0]
+        self.assertEqual(proposal["kind"], "field_check")
+        occurred = (MODULE.utcnow() + dt.timedelta(seconds=2)).isoformat()
+        connection.execute(
+            "INSERT INTO operations(event_id, field_id, disease_id, operation_type, "
+            "occurred_at, payload_json, source_ref, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "op-generic-outcome", "field_1", "", "follow_up_observation",
+                occurred, "{}", "test", occurred,
+            ),
+        )
+        connection.commit()
+        result = MODULE.reconcile_proposals_from_operations(
+            connection, MODULE.field_profiles(str(self.repo)),
+        )
+        self.assertEqual(result, [])
+        self.assertEqual(MODULE.proposal_by_id(connection, proposal["id"])["status"], "pending")
+
+    def test_record_decision_rejects_closed_and_system_proposals(self):
+        connection = self.connection()
+        proposal = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "field_check", "target": "farmer",
+            "priority": 90, "title": "Alert", "message": "Alert",
+            "rationale": "fixture", "evidence": [],
+        })
+        connection.execute("UPDATE proposals SET status='completed' WHERE id=?", (proposal["id"],))
+        connection.commit()
+        result = MODULE.mode_decision(connection, {
+            "proposal_id": proposal["id"], "decision": "accepted", "note": "late",
+        })
+        self.assertEqual(result["status"], "error")
+        decisions = connection.execute(
+            "SELECT COUNT(*) FROM decisions WHERE proposal_id=?", (proposal["id"],),
+        ).fetchone()[0]
+        self.assertEqual(decisions, 0)
+        system = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "refresh_required", "target": "system",
+            "priority": 100, "title": "Internal", "message": "Internal",
+            "rationale": "fixture", "evidence": [],
+        })
+        result = MODULE.mode_decision(connection, {
+            "proposal_id": system["id"], "decision": "accepted", "note": "yes",
+        })
+        self.assertEqual(result["status"], "error")
+        self.assertIn("internal", result["error"])
+
+    def test_raise_alert_threshold_decision_changes_field_thresholds(self):
+        connection = self.connection()
+        proposal = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "investigation:alert_calibration",
+            "target": "farmer", "priority": 72, "title": "Calibration",
+            "message": "Calibration", "rationale": "fixture",
+            "evidence": [{"topic": "alert_calibration"}],
+        })
+        result = MODULE.mode_decision(connection, {
+            "proposal_id": proposal["id"], "decision": "accepted",
+            "option_id": "raise_alert_threshold", "note": "raise it",
+        })
+        self.assertTrue(result["alert_thresholds"]["raised"])
+        thresholds = MODULE.field_alert_thresholds(connection, "field_1")
+        self.assertGreater(thresholds["powdery_mildew"], 50.0)
+        self.assertGreater(thresholds["black_rot"], 85.0)
+        observations = [{
+            "kind": "disease_state:powdery_mildew", "freshness": "current",
+            "source_ref": "test", "fingerprint": "f",
+            "payload": {
+                "disease": "powdery_mildew", "powdery_uc_risk": 55.0,
+                "powdery_pmi": 1.0, "powdery_pmi_treatment_due": False,
+            },
+        }]
+        summary = MODULE.signal_summary(observations, "en", thresholds)
+        self.assertFalse(summary["alert"])
+
+    def test_hardware_refusal_is_remembered_regardless_of_ages(self):
+        connection = self.connection()
+        old = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "investigation:leaf_wetness_proxy",
+            "target": "farmer", "priority": 72, "title": "Wetness",
+            "message": "Wetness", "rationale": "fixture",
+            "evidence": [{"investigation_id": 1, "option_costs": ["none", "hardware"]}],
+        })
+        connection.execute(
+            "UPDATE proposals SET created_at='2026-01-01T00:00:00+00:00' WHERE id=?",
+            (old["id"],),
+        )
+        connection.commit()
+        result = MODULE.mode_decision(connection, {
+            "proposal_id": old["id"], "decision": "rejected", "note": "no",
+        })
+        self.assertEqual(result["status"], "success")
+        self.assertFalse(MODULE.hardware_option_allowed(connection, "field_1"))
+
+    def test_refresh_black_rot_accepts_relative_repo_path(self):
+        (self.repo / "black_rot.py").write_text(
+            "import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8",
+        )
+        relative = os.path.relpath(self.repo, os.getcwd())
+        result = MODULE.refresh_black_rot_from_observation(
+            relative, "field_1", "2026-06-12T05:30:00+00:00",
+        )
+        self.assertTrue(result["ok"], result)
+        invalid = MODULE.refresh_black_rot_from_observation(
+            relative, "field_1", "not-a-date",
+        )
+        self.assertFalse(invalid["ok"])
+
+    def test_refresh_black_rot_rejects_non_object_helper_output(self):
+        (self.repo / "black_rot.py").write_text(
+            "print('[]')\n", encoding="utf-8",
+        )
+        result = MODULE.refresh_black_rot_from_observation(
+            str(self.repo), "field_1", "2026-06-12T05:30:00+00:00",
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["result"], {})
+
+    def test_treatment_does_not_close_weekly_first_symptom_question(self):
+        connection = self.connection()
+        proposal = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": MODULE.FIRST_SYMPTOM_KIND,
+            "target": "farmer", "priority": 80, "title": "Weekly",
+            "message": "Weekly", "rationale": "fixture",
+            "evidence": [{"first_symptom_question": {
+                "disease": "downy_mildew", "week": "2026-W23",
+                "fields": ["field_1"], "recorded": {},
+            }}],
+        })
+        occurred = (MODULE.utcnow() + dt.timedelta(seconds=2)).isoformat()
+        connection.execute(
+            "INSERT INTO operations(event_id, field_id, disease_id, operation_type, "
+            "occurred_at, payload_json, source_ref, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "op-treatment-symptom", "field_1", "downy_mildew", "treatment",
+                occurred, "{}", "test", occurred,
+            ),
+        )
+        connection.commit()
+        MODULE.close_first_symptom_questions(connection)
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["status"], "pending",
+        )
+        connection.execute(
+            "INSERT INTO operations(event_id, field_id, disease_id, operation_type, "
+            "occurred_at, payload_json, source_ref, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "op-symptom-symptom", "field_1", "downy_mildew", "detected_mildew",
+                occurred, "{}", "test", occurred,
+            ),
+        )
+        connection.commit()
+        MODULE.close_first_symptom_questions(connection)
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["status"], "completed",
+        )
+
+    def test_study_report_number_handles_non_finite_values(self):
+        self.assertEqual(MODULE.study_report.number(float("nan")), "?")
+        self.assertEqual(MODULE.study_report.number(float("inf")), "?")
+        self.assertEqual(MODULE.study_report.number(float("-inf")), "?")
+
+    def test_pack_uses_field_alert_kind_and_season_metadata(self):
+        start, start_month, months = PACK_MODULE.field_season_window({
+            "metadata": {"leaf_10cm_mm_dd": "03-15", "season_end_mm_dd": "10-31"},
+        })
+        self.assertEqual((start, start_month, months), ("03-15", 3, [3, 4, 5, 6, 7, 8, 9, 10]))
+        database = self.state / "proactive_field.db"
+        self.state.mkdir(parents=True, exist_ok=True)
+        sqlite3.connect(database).close()
+        context = {"params_in": {"repo_path": str(self.repo), "state_dir": str(self.state)}}
+        sources = PACK_MODULE.calibration_sources(context)
+        alerts = sources["vineyard:field_1"]["alerts"]
+        self.assertIn("kind = 'field_check'", alerts["where"])
+
+    def test_profile_and_scouting_priorities_pass_default_threshold(self):
+        connection = self.connection()
+        config = json.loads((self.repo / "agent_config.yaml").read_text(encoding="utf-8"))
+        del config["fields"][0]["variety"]
+        del config["fields"][0]["metadata"]["rootstock"]
+        (self.repo / "agent_config.yaml").write_text(json.dumps(config), encoding="utf-8")
+        self.write_complete_states(powdery_risk=20.0, powdery_due=False)
+        result = MODULE.mode_observe(connection, self.params(), create=True)
+        kinds = {item["kind"]: item["priority"] for item in result["proposals"]}
+        self.assertEqual(kinds.get("profile_clarification"), MODULE.DEFAULT_NOTIFICATION_THRESHOLD)
+
+    def test_scouting_evidence_is_deliverable_with_default_threshold(self):
+        connection = self.connection()
+        for disease in ("downy_mildew", "powdery_mildew", "black_rot"):
+            payload = self.state_payload(disease=disease, powdery_risk=20.0, powdery_due=False)
+            payload["latest"]["trained"] = 0
+            self.write_state(payload)
+        result = MODULE.mode_observe(connection, self.params(), create=True)
+        scouting = [item for item in result["proposals"] if item["kind"] == "scouting_evidence"]
+        self.assertEqual(len(scouting), 1)
+        self.assertGreaterEqual(scouting[0]["priority"], MODULE.DEFAULT_NOTIFICATION_THRESHOLD)
 
 
 class DeliveryHelperVersionTest(unittest.TestCase):

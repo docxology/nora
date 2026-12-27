@@ -6,13 +6,38 @@ input_format: env
 output_format: json
 timeout: 30
 requires_hardware: true
+parameters:
+  - name: image_path
+    type: string
+    default: /tmp/capture.jpg
+  - name: model_path
+    type: string
+returns:
+  - status
+  - message
 ---
 # TPU Feature Extractor
-Converts an image into a high-dimensional mathematical vector (Embedding).
+
+**Not implemented in this repository.** No TPU embedding backend is shipped,
+so the skill refuses to fabricate a hash or synthetic vector as an embedding.
+When called with a valid image and model it returns `status: "unsupported"` with
+no `embedding`/`dimension` fields and exits nonzero.
 
 ### Inputs
 *   `SKILL_IMAGE_PATH`: Path to image (Default: /tmp/capture.jpg)
 *   `SKILL_MODEL_PATH`: Path to an embedding model (e.g., mobilenet_v2_embedding.cvimodel)
 
-### Logic
-Uses the TPU to run a truncated neural network. Instead of a "Class Label," it returns the raw output of the last hidden layer. This is the "Digital Signature" of the object.
+### Path confinement
+- Image paths must be absolute, contain no `..` traversal, and resolve under
+  configured roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`, `NORA_MEDIA_DIR`,
+  `NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the dedicated `/tmp/nora`
+  temporary root, the legacy `/tmp/observations` directory, or the exact
+  legacy capture files (`/tmp/capture.jpg`, `/tmp/test_photo.jpg`,
+  `/tmp/test_capture.jpg`, `/tmp/sync_frame.jpg`, `/tmp/frame.jpg`,
+  `/tmp/vision_sync.jpg`). Arbitrary `/tmp` files and symlink escapes are
+  rejected.
+- Model paths must resolve under those media roots plus `/root/models`,
+  `/root/libs_patch`, `/root/cvitek-tdl-sdk-sg200x/cvimodel`, or directories
+  in `NORA_MODEL_DIRS`.
+- Missing/empty files or paths escaping those roots return `status: "error"`
+  with a nonzero exit code. Images larger than 50 MiB are rejected.

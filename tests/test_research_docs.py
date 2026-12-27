@@ -11,6 +11,69 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
+INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+HTML_ATTR = re.compile(r'(?:href|src|srcset)="([^"]+)"')
+REFERENCE_DEF = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)", re.M)
+INLINE_CODE = re.compile(r"`[^`\n]*`")
+
+
+def strip_code(text):
+    """Drop fenced and inline code so examples are not checked as links."""
+    kept = []
+    fence = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        marker = re.match(r"^(`{3,}|~{3,})", stripped)
+        if marker:
+            char = marker.group(1)[0]
+            if fence is None:
+                fence = char
+                continue
+            if stripped.startswith(char * 3):
+                fence = None
+                continue
+        if fence is None:
+            kept.append(INLINE_CODE.sub("", line))
+    return "\n".join(kept)
+
+
+def link_targets(text):
+    text = strip_code(text)
+    for match in INLINE_LINK.finditer(text):
+        raw = match.group(1).strip()
+        if raw.startswith("<"):
+            end = raw.find(">")
+            if end != -1:
+                yield raw[1:end]
+            continue
+        parts = raw.split()
+        if parts:
+            yield parts[0]
+    yield from HTML_ATTR.findall(text)
+    for match in REFERENCE_DEF.finditer(text):
+        yield match.group(1).strip("<>")
+
+
+def local_target(document, target):
+    parsed = urlparse(target)
+    if parsed.scheme or parsed.netloc or not parsed.path:
+        return None
+    path = unquote(parsed.path)
+    if path.startswith("/"):
+        return (ROOT / path.lstrip("/")).resolve()
+    return (document.parent / path).resolve()
+
+
+def markdown_documents():
+    documents = list(ROOT.glob("*.md"))
+    docs = ROOT / "docs"
+    if docs.is_dir():
+        documents.extend(docs.rglob("*.md"))
+    deploy_readme = ROOT / "deploy" / "README.md"
+    if deploy_readme.is_file():
+        documents.append(deploy_readme)
+    return sorted(set(documents))
+
 
 class ResearchDocumentationTest(unittest.TestCase):
     def test_readme_names_the_board_and_a_first_run(self):
@@ -20,21 +83,32 @@ class ResearchDocumentationTest(unittest.TestCase):
         self.assertIn("python3 examples/virtual_bench.py", readme)
         self.assertTrue((ROOT / "examples/virtual_bench.py").is_file())
 
-    def test_readme_links_and_diagram_sources_resolve(self):
-        readme = (ROOT / "README.md").read_text()
-        targets = re.findall(r"\[[^\]]*\]\(([^\s)]+)\)", readme)
-        targets += re.findall(r'(?:href|src|srcset)="([^"]+)"', readme)
-        for target in targets:
-            parsed = urlparse(target)
-            if parsed.scheme or parsed.netloc or not parsed.path:
-                continue
-            path = (ROOT / unquote(parsed.path)).resolve()
+    def test_all_repository_markdown_links_resolve(self):
+        checked = 0
+        for document in markdown_documents():
+            text = document.read_text(encoding="utf-8")
+            for target in link_targets(text):
+                candidate = local_target(document, target)
+                if candidate is None:
+                    continue
+                checked += 1
+                with self.subTest(document=str(document.relative_to(ROOT)), target=target):
+                    self.assertTrue(
+                        candidate.exists(),
+                        f"{document.relative_to(ROOT)} has a broken link: {target}",
+                    )
+        self.assertGreater(checked, 20)
+
+    def test_readme_diagram_sources_are_valid_svgs(self):
+        readme = ROOT / "README.md"
+        svgs = [t for t in link_targets(readme.read_text(encoding="utf-8")) if t.endswith(".svg")]
+        self.assertTrue(svgs)
+        for target in svgs:
+            candidate = local_target(readme, target)
             with self.subTest(target=target):
-                self.assertTrue(path.exists(), target)
-                if path.suffix == ".svg":
-                    root = ET.parse(path).getroot()
-                    self.assertIn("viewBox", root.attrib)
-                    self.assertIsNotNone(root.find("{http://www.w3.org/2000/svg}title"))
+                root = ET.parse(candidate).getroot()
+                self.assertIn("viewBox", root.attrib)
+                self.assertIsNotNone(root.find("{http://www.w3.org/2000/svg}title"))
 
     def test_guide_example_runs_without_an_application(self):
         guide = (ROOT / "docs/proactive-agent/index.md").read_text()
@@ -62,7 +136,11 @@ class ResearchDocumentationTest(unittest.TestCase):
         self.assertIn("TimeoutStartSec=120", service)
         self.assertIn("KillMode=control-group", service)
         self.assertIn("--pack-dirs=/opt/nora/packs", service)
+        self.assertIn("EnvironmentFile=-/opt/nora/nora.env", service)
+        self.assertIn("ReadWritePaths=/opt/nora/state /opt/nora/monitors", service)
         self.assertIn("OnUnitInactiveSec=15min", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertIn("RandomizedDelaySec=", timer)
         for dependency in ("goidanich", "supabase", "telegram", "vineyard"):
             self.assertNotIn(dependency, service.lower())
 

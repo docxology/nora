@@ -1,15 +1,24 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 from maix import audio, app, image
 from st7789 import ST7789
 from key import Key
 from led import Led
-from picoclaw import PicoclawAgent, write_startup_diagnostics
+from picoclaw import (
+    PicoclawAgent,
+    default_runtime_dir,
+    ensure_private_dir,
+    write_private_text,
+    write_startup_diagnostics,
+)
 from asr import asr_session, get_asr_backend, ASRNotConfiguredError
 from config import (
     setup_logging,
@@ -31,11 +40,10 @@ from ui import (
 def _write_yaml(path: str, data: dict) -> None:
     try:
         import yaml
-        with open(path, "w", encoding="utf-8") as handle:
-            yaml.safe_dump(data, handle, sort_keys=False, allow_unicode=True)
+        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     except Exception:
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+    write_private_text(Path(path), text)
 
 
 def _payload_task_data(response, source: str) -> dict:
@@ -109,14 +117,20 @@ def _payload_task_data(response, source: str) -> dict:
     return task
 
 
+def _task_directory() -> Path:
+    override = os.environ.get("PICOCLAW_TASK_DIR", "").strip()
+    if override:
+        return Path(override)
+    return default_runtime_dir() / "tasks"
+
+
 def _write_executor_task(response, source: str) -> None:
     if not response or not ((response.text or "").strip() or response.payload):
         return
-    task_dir = "/tmp/pico_tasks"
-    os.makedirs(task_dir, exist_ok=True)
+    task_dir = ensure_private_dir(_task_directory())
     timestamp = int(time.time() * 1000)
-    task_file = os.path.join(task_dir, f"task_{timestamp}.yaml")
-    _write_yaml(task_file, _payload_task_data(response, source))
+    task_file = task_dir / f"task_{timestamp}.yaml"
+    _write_yaml(str(task_file), _payload_task_data(response, source))
 
 
 # -----------------------------------------------------------------------

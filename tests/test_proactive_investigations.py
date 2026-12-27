@@ -195,6 +195,13 @@ class InvestigationTestCase(unittest.TestCase):
     def params(self, **extra):
         return {"repo_path": str(self.repo), "state_dir": str(self.state), **extra}
 
+    def write_black_rot_stub(self, ok=True):
+        (self.repo / "black_rot.py").write_text(
+            "import json, sys\n"
+            f"print(json.dumps({{'ok': {ok!r}}}))\n",
+            encoding="utf-8",
+        )
+
     def tick(self, connection):
         return MODULE.mode_observe(connection, self.params(), create=True)
 
@@ -398,6 +405,7 @@ class LeafWetnessInvestigationTest(InvestigationTestCase):
         )
 
     def test_wet_leaf_confirmation_becomes_evidence_and_closes_source_review(self):
+        self.write_black_rot_stub()
         self.write_series(rh95_hours=0, overrides={
             self.day(30): self.ambiguous(potential=118.0, primary=44.0),
             self.day(12): self.ambiguous(potential=96.0, primary=31.0),
@@ -434,6 +442,8 @@ class LeafWetnessInvestigationTest(InvestigationTestCase):
         })
 
         self.assertEqual(result["status"], "success")
+        self.assertNotEqual(result["observed_at"], result["recorded_at"])
+        self.assertTrue(result["model_refresh"]["ok"])
         self.assertTrue(result["field_evidence"]["wet"])
         self.assertTrue(result["field_evidence"]["written_to_model_database"])
         self.assertEqual(result["autonomous_follow_up"]["verdict"], "resolved_local")
@@ -449,9 +459,16 @@ class LeafWetnessInvestigationTest(InvestigationTestCase):
         ).fetchone()[0]
         self.assertEqual(status, "resolved_by_field_evidence")
         stored = sqlite3.connect(self.repo / "goidanich.db").execute(
-            "SELECT wet, source FROM leaf_wetness_observations WHERE field_id='field_1'"
+            "SELECT wet, source, recorded_at FROM leaf_wetness_observations WHERE field_id='field_1'"
         ).fetchone()
-        self.assertEqual(stored, (1, "farmer_confirmed"))
+        self.assertEqual(stored[:2], (1, "farmer_confirmed"))
+        self.assertTrue(stored[2])
+        fact_row = connection.execute(
+            "SELECT value_json FROM facts WHERE predicate='leaf_wetness_observation'"
+        ).fetchone()
+        fact_value = json.loads(fact_row["value_json"])
+        self.assertEqual(fact_value["observed_at"], f"{self.day(12)}T05:30:00+00:00")
+        self.assertTrue(fact_value["recorded_at"])
 
         self.assertEqual(
             connection.execute(
@@ -498,6 +515,156 @@ class LeafWetnessInvestigationTest(InvestigationTestCase):
         self.assertEqual(second["recovered_farmer_evidence"], [])
 
 
+class WetnessPersistenceAndRoutingRegressionTest(InvestigationTestCase):
+    def test_negative_humides_answer_is_not_wet(self):
+        for text in (
+            "No, estan humides", "no estan humides", "Les fulles no estan humides",
+            "No, estan humedas", "mullat? no",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(MODULE.leaf_wetness_reply(text))
+
+    def test_missing_field_database_leaves_wetness_proposal_retryable(self):
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(12): self.ambiguous(),
+        })
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        self.write_black_rot_stub()
+        missing_repo = self.root / "missing-field-repo"
+        result = MODULE.mode_decision(connection, {
+            **self.params(repo_path=str(missing_repo)),
+            "proposal_id": proposal["id"],
+            "decision": "accepted",
+            "option_id": "same_day_canopy_check",
+            "leaf_wet": True,
+            "note": "Sí, mullades",
+        })
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["written"])
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["status"], "pending",
+        )
+        self.assertFalse(connection.execute("SELECT * FROM decisions").fetchall())
+        self.assertFalse(connection.execute(
+            "SELECT * FROM facts WHERE predicate='leaf_wetness_observation'"
+        ).fetchall())
+
+    def test_failed_black_rot_rerun_keeps_proposal_pending(self):
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(12): self.ambiguous(),
+        })
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        result = MODULE.mode_decision(connection, {
+            **self.params(),
+            "proposal_id": proposal["id"],
+            "decision": "accepted",
+            "option_id": "same_day_canopy_check",
+            "leaf_wet": True,
+            "note": "Sí, mullades",
+        })
+        self.assertEqual(result["status"], "error")
+        self.assertIn("pending for retry", result["message"])
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["status"], "pending",
+        )
+        self.assertTrue(result["field_evidence"]["written_to_model_database"])
+        self.assertFalse(result["model_refresh"]["ok"])
+        self.assertFalse(connection.execute("SELECT * FROM decisions").fetchall())
+
+    def test_invalid_observed_at_is_rejected_without_writing(self):
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(12): self.ambiguous(),
+        })
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        result = MODULE.mode_decision(connection, {
+            **self.params(),
+            "proposal_id": proposal["id"],
+            "decision": "accepted",
+            "option_id": "same_day_canopy_check",
+            "leaf_wet": True,
+            "observed_at": "not-a-date",
+        })
+        self.assertEqual(result["status"], "confirmation_required")
+        self.assertIn("valid observed_at", result["missing"])
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["status"], "pending",
+        )
+
+    def test_resolved_investigation_supersedes_pending_proposal(self):
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(12): self.ambiguous(),
+        })
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        self.field_db.execute("DELETE FROM black_rot_daily_predictions")
+        self.field_db.commit()
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(29): self.confirmed_crossing(),
+            self.day(12): self.ambiguous(),
+            self.day(11): self.confirmed_crossing(),
+        })
+        second = self.tick(connection)
+        self.assertEqual(second["proposals"], [])
+        stored = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["delivery_status"], "superseded")
+
+    def test_delivery_skips_proposal_whose_investigation_is_no_longer_latest(self):
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(12): self.ambiguous(),
+        })
+        connection = self.connection()
+        proposal = self.tick(connection)["proposals"][0]
+        self.field_db.execute("DELETE FROM black_rot_daily_predictions")
+        self.field_db.commit()
+        self.write_series(overrides={
+            self.day(30): self.ambiguous(),
+            self.day(29): self.confirmed_crossing(),
+            self.day(12): self.ambiguous(),
+            self.day(11): self.confirmed_crossing(),
+        })
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        MODULE.run_field_investigations(connection, profile, str(self.repo))
+        result = MODULE.queue_proposal(connection, proposal, str(self.state), 70, mock.Mock())
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("no longer current", result["reason"])
+        self.assertEqual(
+            MODULE.proposal_by_id(connection, proposal["id"])["delivery_status"],
+            "superseded",
+        )
+
+    def test_humidity_driven_coverage_does_not_claim_rain(self):
+        self.write_series(overrides={
+            self.day(20): self.ambiguous(),
+            self.day(19): {
+                "infection_index": 140.0,
+                "potential_infection_index": 160.0,
+                "rain": 0.0,
+                "rain_wet_hours": 0,
+                "humidity_wet_hours": 14,
+                "infection_event": 1,
+            },
+        })
+        connection = self.connection()
+        result = self.tick(connection)
+        finding = self.investigation(result, "leaf_wetness_proxy")
+        self.assertEqual(finding["verdict"], "not_material")
+        self.assertEqual(finding["findings"]["uncertain_days_covered_by_rain"], 0)
+        self.assertEqual(finding["findings"]["uncertain_days_covered_by_humidity"], 1)
+        rendered = INVESTIGATIONS.render_report("ca", "Camp Nord", finding)
+        self.assertIn("per humitat", rendered["message"])
+        self.assertNotIn("senyal confirmat de pluja", rendered["message"])
+
+
 class PeerAndCalibrationInvestigationTest(InvestigationTestCase):
     def add_peer_signal(self, days_ago=2, latitude=41.315, longitude=1.705,
                         disease="black_rot"):
@@ -540,6 +707,45 @@ class PeerAndCalibrationInvestigationTest(InvestigationTestCase):
         self.assertIn("inspecció dirigida", message)
         self.assertNotIn("sensor", message.lower())
         self.assertIn("No proposo comprar res", message)
+
+    def test_a_treatment_is_not_counted_as_a_confirmed_inspection(self):
+        self.write_series()
+        self.add_peer_signal()
+        connection = self.connection()
+        occurred = (MODULE.utcnow() - dt.timedelta(hours=1)).isoformat()
+        connection.execute(
+            "INSERT INTO operations(event_id, field_id, disease_id, operation_type, "
+            "occurred_at, payload_json, source_ref, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "op-treatment", "field_1", "black_rot", "treatment", occurred,
+                "{}", "test", occurred,
+            ),
+        )
+        connection.commit()
+        result = self.tick(connection)
+        finding = self.investigation(result, "peer_signal_divergence")
+        self.assertEqual(finding["verdict"], "material_unresolved")
+        self.assertIsNone(finding["findings"]["recent_local_inspection"])
+        self.assertEqual(result["proposals"][0]["kind"], "investigation:peer_signal_divergence")
+
+    def test_missing_local_model_does_not_claim_agreement(self):
+        self.write_series()
+        self.add_peer_signal()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        observations = [
+            item for item in MODULE.latest_observations(connection, "field_1")
+            if item["kind"] != "disease_state:black_rot"
+        ]
+        records = MODULE.run_field_investigations(
+            connection, profile, str(self.repo), observations=observations,
+        )
+        finding = [item for item in records if item["topic"] == "peer_signal_divergence"][0]
+        self.assertEqual(finding["verdict"], "not_material")
+        self.assertEqual(finding["headline"]["reason"], "local_model_unavailable")
+        rendered = INVESTIGATIONS.render_report("en", "Camp Nord", finding)
+        self.assertIn("No local model state", rendered["message"])
+        self.assertNotIn("now agree", rendered["message"])
 
     def test_a_distant_signal_does_not_generate_a_message(self):
         self.write_series()
@@ -626,6 +832,28 @@ class PeerAndCalibrationInvestigationTest(InvestigationTestCase):
         self.assertIn("5 inspeccions netes", calibration["message"])
         self.assertIn("pujar el llindar d'avís", calibration["message"])
         self.assertNotIn("sensor", calibration["message"].lower())
+
+    def test_non_finite_values_and_non_object_json_columns_are_rejected(self):
+        self.assertEqual(INVESTIGATIONS.as_float("nan"), 0.0)
+        self.assertEqual(INVESTIGATIONS.as_float("inf"), 0.0)
+        self.assertEqual(INVESTIGATIONS.as_float("-inf"), 0.0)
+        self.assertEqual(INVESTIGATIONS.as_float(float("nan"), None), None)
+        self.assertEqual(INVESTIGATIONS.as_float("2.5"), 2.5)
+        self.assertEqual(INVESTIGATIONS.as_int("inf"), 0)
+        self.assertEqual(INVESTIGATIONS.as_int("nan"), 0)
+        self.assertEqual(INVESTIGATIONS.as_int(3.0), 3)
+        finding = INVESTIGATIONS.investigation_dict({
+            "headline_json": "[]",
+            "findings_json": "[]",
+            "limitations_json": "{}",
+            "options_json": "null",
+            "evidence_json": '"text"',
+            "internal_actions_json": "{bad",
+        })
+        self.assertEqual(finding["headline"], {})
+        self.assertEqual(finding["findings"], {})
+        for key in ("limitations", "options", "evidence", "internal_actions"):
+            self.assertEqual(finding[key], [])
 
 
 class InvestigationModeTest(InvestigationTestCase):

@@ -71,6 +71,11 @@ use that address. Then:
 4. Correct the draft and call again. When two series pass, the skill is
    installed. After eight failed drafts, ask a person to look at the device.
 
+The draft is copied to a read-only snapshot and validated before it is run.
+Symlinks and special files are refused. If any file in the snapshot changes
+while it is being tested, the draft is rejected and the changed code is never
+installed; the validated snapshot is installed atomically instead.
+
 Read only. A reader that writes settings to a device belongs under `control`.
 
 ## Learning to control
@@ -87,7 +92,12 @@ Read only. A reader that writes settings to a device belongs under `control`.
 
 The person in charge of the equipment gives `min`, `max` and `rest`. Nora never
 leaves that range, and puts the control back to `rest` at the end, also after an
-error. Never invent a safe range: ask for it.
+error. With `whole_numbers`, the range is narrowed inward to the whole numbers
+inside it (`ceil(min)` to `floor(max)`); if there are fewer than two whole
+numbers, or `rest` rounds outside that range, learning stops before touching the
+control. A rounded setting is checked again against the range before it is
+sent, and is refused if rounding would leave it. Never invent a safe range: ask
+for it.
 
 The first five experiments cover the range in random order. Each later one is
 predicted first and goes where the response is known least. The skill is saved
@@ -107,3 +117,11 @@ Learned skills are beside this one, each with `equipment.json` and
 `experiments.jsonl`. All experiments, also the failed ones, are in
 `experiments.jsonl` of the state folder. Journals go to the folder that the
 research engine reads.
+
+Writes are confined to the configured trusted roots: `skills_dir` is
+`NORA_SKILLS_DIR` (default beside this skill), `state_dir` is
+`NORA_EQUIPMENT_DIR` or `NORA_STATE_DIR`, and `journal_dir` is
+`NORA_JOURNAL_DIRS`. `NORA_TRUSTED_ROOTS` may add other roots (separated by the
+platform path separator). Symlinked state, journal and skill paths, and `..`
+traversal, are refused. A draft `candidate_path` may be read from anywhere, but
+it is copied into the trusted state folder before validation.

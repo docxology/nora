@@ -1,26 +1,126 @@
+from __future__ import annotations
+
 import asyncio
+import datetime as dt
 import json
 import logging
+import math
 import os
 import re
+import signal
 import socket
+import stat
 import subprocess
+import threading
 import time
 import unicodedata
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import websockets
+try:
+    import websockets
+except ImportError:  # pragma: no cover - board image ships websockets
+    websockets = None
 
 logger = logging.getLogger(__name__)
 
 GATEWAY_HOST = "127.0.0.1"
 GATEWAY_PORT = 18790
+GATEWAY_VERIFY_TIMEOUT_SECONDS = 10.0
+GATEWAY_VERIFY_DELAY = 0.2
 GATEWAY_CMD = os.environ.get("PICOCLAW_GATEWAY_CMD", "/opt/picoclaw/picoclaw gateway -E")
-GATEWAY_LOG_PATH = Path(os.environ.get("PICOCLAW_GATEWAY_LOG", "/tmp/picoclaw_gateway.log"))
 SECURITY_YML_PATH = Path(os.environ.get("PICOCLAW_SECURITY_YML", "/root/.picoclaw/.security.yml"))
 PID_FILE_PATH = Path(os.environ.get("PICOCLAW_PID_FILE", "/root/.picoclaw/.picoclaw.pid"))
+
+
+def default_runtime_dir() -> Path:
+    override = os.environ.get("PICOCLAW_RUNTIME_DIR", "").strip()
+    if override:
+        return Path(override)
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        return Path(xdg_runtime) / "picoclaw"
+    return Path.home() / ".cache" / "picoclaw"
+
+
+RUNTIME_DIR = default_runtime_dir()
+GATEWAY_LOG_PATH = Path(os.environ.get("PICOCLAW_GATEWAY_LOG") or RUNTIME_DIR / "picoclaw_gateway.log")
+
+
+def _ensure_not_special_parent(path: Path) -> None:
+    if str(path) in {"/", "/tmp", "/var/tmp"}:
+        raise PermissionError(f"refusing to use shared directory as private runtime dir: {path}")
+
+
+def ensure_private_dir(path: Path) -> Path:
+    path = Path(path)
+    _ensure_not_special_parent(path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path, 0o700)
+        return path
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"refusing non-directory or symlink private dir: {path}")
+    os.chmod(path, 0o700)
+    return path
+
+
+def _prepare_private_parent(path: Path) -> None:
+    parent = Path(path).parent
+    if not parent.exists():
+        ensure_private_dir(parent)
+        return
+    info = os.lstat(parent)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"refusing unsafe parent directory for private file: {parent}")
+
+
+def _open_private_file(path: Path, flags: int):
+    path = Path(path)
+    _prepare_private_parent(path)
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def open_private_write(path: Path):
+    fd = _open_private_file(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def write_private_text(path: Path, text: str) -> None:
+    with open_private_write(path) as handle:
+        handle.write(text)
+
+
+def open_private_append(path: Path):
+    fd = _open_private_file(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    return os.fdopen(fd, "ab", buffering=0)
+
+
+def _read_regular_text(path: Path, max_bytes: int = 65536) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        data = os.read(fd, max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} bytes: {path}")
+        return data.decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
 CONTRACT_PATHS = [
     Path(p) for p in os.environ.get(
         "PICOCLAW_CONTRACT_PATHS",
@@ -50,10 +150,23 @@ CONTEXT_HARD_MAX_CHARS = 131072
 CONTEXT_MAX_CHARS = int(os.environ.get("PICOCLAW_CONTEXT_MAX_CHARS", str(CONTEXT_HARD_MAX_CHARS)))
 if not 0 < CONTEXT_MAX_CHARS <= CONTEXT_HARD_MAX_CHARS:
     raise ValueError(f"PICOCLAW_CONTEXT_MAX_CHARS must be between 1 and {CONTEXT_HARD_MAX_CHARS}")
-DEBUG_CONTEXT_PATH = Path(os.environ.get("PICOCLAW_DEBUG_CONTEXT", "/tmp/picoclaw_loaded_context.md"))
-DEBUG_STARTUP_PATH = Path(os.environ.get("PICOCLAW_DEBUG_STARTUP", "/tmp/picoclaw_startup_diagnostics.json"))
+DEBUG_CONTEXT_PATH = Path(os.environ.get("PICOCLAW_DEBUG_CONTEXT") or RUNTIME_DIR / "picoclaw_loaded_context.md")
+DEBUG_STARTUP_PATH = Path(os.environ.get("PICOCLAW_DEBUG_STARTUP") or RUNTIME_DIR / "picoclaw_startup_diagnostics.json")
 MAX_TOOL_CALLS = int(os.environ.get("PICOCLAW_MAX_TOOL_CALLS", "8"))
 GOIDANICH_REPO_PATH = Path(os.environ.get("PICOCLAW_GOIDANICH_REPO", "/root/.picoclaw/workspace/goidanich"))
+SKILL_DEFAULT_TIMEOUT_SECONDS = 60.0
+try:
+    _skill_timeout_max = float(os.environ.get("PICOCLAW_SKILL_TIMEOUT_MAX_SECONDS", "60"))
+except ValueError:
+    _skill_timeout_max = 60.0
+SKILL_TIMEOUT_MAX_SECONDS = (
+    _skill_timeout_max if math.isfinite(_skill_timeout_max) and _skill_timeout_max > 0 else 60.0
+)
+try:
+    _skill_output_max = int(os.environ.get("PICOCLAW_SKILL_OUTPUT_MAX_BYTES", "65536"))
+except ValueError:
+    _skill_output_max = 65536
+SKILL_OUTPUT_MAX_BYTES = _skill_output_max if _skill_output_max > 0 else 65536
 PLOT_REQUEST_TERMS = (
     "plot", "plots", "graph", "graphs", "dashboard", "dashboards",
     "grafico", "graficos", "grafica", "graficas", "grafic", "grafics",
@@ -66,69 +179,130 @@ PLOT_REQUEST_VERBS = (
 )
 
 
-def _load_pid_token() -> str:
-    try:
-        if not PID_FILE_PATH.exists():
-            return ""
-        data = json.loads(PID_FILE_PATH.read_text(encoding="utf-8"))
-        return str(data.get("token", "")).strip()
-    except Exception:
+def _strip_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if not value:
         return ""
-
-
-def _load_pico_token_from_yml() -> str:
-    env_token = os.environ.get("PICO_TOKEN", "").strip()
-    if env_token:
-        return env_token
-
-    try:
-        if not SECURITY_YML_PATH.exists():
-            return ""
-
-        lines = SECURITY_YML_PATH.read_text(encoding="utf-8").splitlines()
-        in_channels = False
-        in_pico = False
-
-        for raw in lines:
-            line = raw.rstrip()
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+    if value[0] in ("'", '"'):
+        quote = value[0]
+        output = []
+        index = 1
+        while index < len(value):
+            char = value[index]
+            if quote == '"' and char == "\\" and index + 1 < len(value):
+                escaped = value[index + 1]
+                output.append({"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(escaped, escaped))
+                index += 2
                 continue
+            if char == quote:
+                if quote == "'" and index + 1 < len(value) and value[index + 1] == "'":
+                    output.append("'")
+                    index += 2
+                    continue
+                return "".join(output)
+            output.append(char)
+            index += 1
+        return "".join(output)
+    return re.split(r"\s+#", value, 1)[0].strip()
 
-            indent = len(line) - len(line.lstrip(" "))
 
-            if not in_channels:
-                if indent == 0 and stripped == "channels:":
-                    in_channels = True
-                continue
+def _split_yaml_key_value(line: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and char == "\\":
+            escaped = True
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if char == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if char == ":" and not in_single and not in_double:
+            return line[:index].strip().strip("'\""), line[index + 1:].strip()
+    return None
 
-            if in_channels and indent == 0 and stripped != "channels:":
-                break
 
-            if not in_pico:
-                if indent == 2 and stripped == "pico:":
-                    in_pico = True
-                continue
-
-            if in_pico and indent <= 2:
-                in_pico = False
-                continue
-
-            if in_pico and indent >= 4 and stripped.startswith("token:"):
-                token = stripped.split(":", 1)[1].strip().strip('"').strip("'")
-                return token
-    except Exception:
-        pass
-
+def _parse_security_yml_token_fallback(text: str) -> str:
+    wanted_paths = {
+        ("channels", "pico", "token"),
+        ("channels", "pico", "settings", "token"),
+        ("channel_list", "pico", "token"),
+        ("channel_list", "pico", "settings", "token"),
+    }
+    stack: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        parsed = _split_yaml_key_value(raw.rstrip())
+        if parsed is None:
+            continue
+        key, value = parsed
+        if not key:
+            continue
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        path = tuple(item[1] for item in stack) + (key,)
+        if value:
+            if path in wanted_paths:
+                token = _strip_yaml_scalar(value)
+                if token:
+                    return token
+            continue
+        stack.append((indent, key))
     return ""
 
 
-def _load_pico_token() -> str:
-    pid_token = _load_pid_token()
-    pico_token = _load_pico_token_from_yml()
-    if not pid_token and not pico_token:
+def _yaml_token_from_data(data: object) -> str:
+    if not isinstance(data, dict):
         return ""
-    return f"pico-{pid_token}{pico_token}"
+    for path in (
+        ("channels", "pico", "token"),
+        ("channels", "pico", "settings", "token"),
+        ("channel_list", "pico", "token"),
+        ("channel_list", "pico", "settings", "token"),
+    ):
+        node: object = data
+        for key in path:
+            if not isinstance(node, dict):
+                node = None
+                break
+            node = node.get(key)
+        if isinstance(node, str) and node.strip():
+            return node.strip()
+    return ""
+
+
+def _load_pico_token_from_yml() -> str:
+    for env_name in ("PICOCLAW_CHANNELS_PICO_TOKEN", "PICO_TOKEN"):
+        env_token = os.environ.get(env_name, "").strip()
+        if env_token:
+            return env_token
+
+    try:
+        text = SECURITY_YML_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+    try:
+        import yaml  # optional dependency; fall back to the strict parser below
+        token = _yaml_token_from_data(yaml.safe_load(text))
+        if token:
+            return token
+    except Exception:
+        pass
+    return _parse_security_yml_token_fallback(text)
+
+
+def _load_pico_token() -> str:
+    return _load_pico_token_from_yml()
 
 
 @dataclass
@@ -272,14 +446,43 @@ def _parse_frontmatter(text: str) -> dict:
     return values
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        return Path(path).resolve().is_relative_to(Path(root).resolve())
+    except OSError:
+        return False
+
+
 def _skill_markdown_files(skills_dir: Path) -> list[Path]:
-    if not skills_dir.exists():
+    base = Path(skills_dir)
+    try:
+        if not base.is_dir():
+            return []
+        root = base.resolve()
+    except OSError:
         return []
+    candidates = []
+    direct = base / "SKILL.md"
+    try:
+        if direct.exists():
+            candidates.append(direct)
+        candidates.extend(sorted(base.glob("*/SKILL.md")))
+    except OSError:
+        pass
     files = []
-    direct = skills_dir / "SKILL.md"
-    if direct.exists():
-        files.append(direct)
-    files.extend(sorted(skills_dir.glob("*/SKILL.md")))
+    seen = set()
+    for skill_md in candidates:
+        try:
+            resolved = skill_md.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        files.append(skill_md)
     return files
 
 
@@ -325,19 +528,26 @@ def _load_skill_index(limit: int = SKILL_INDEX_MAX_CHARS) -> str:
 
 
 def _find_skill_dir(name: str) -> Path | None:
-    normalized = name.strip()
-    if not normalized:
+    normalized = (name or "").strip()
+    if not normalized or "\x00" in normalized:
+        return None
+    if normalized in {".", ".."} or "/" in normalized or "\\" in normalized:
+        return None
+    try:
+        if Path(normalized).is_absolute():
+            return None
+    except Exception:
         return None
     for skills_dir in SKILL_DIRS:
-        direct = skills_dir / normalized
-        if (direct / "SKILL.md").exists():
-            return direct
-        if not skills_dir.exists():
+        root = Path(skills_dir)
+        if not root.is_dir():
             continue
-        for skill_md in _skill_markdown_files(skills_dir):
+        for skill_md in _skill_markdown_files(root):
             text = _read_instruction(skill_md)
             skill_name = _extract_frontmatter_value(text, "name") or skill_md.parent.name
             if skill_name == normalized or skill_md.parent.name == normalized:
+                if not _is_within(skill_md.parent, root) or not _is_within(skill_md, root):
+                    continue
                 return skill_md.parent
     return None
 
@@ -378,6 +588,180 @@ def _decode_skill_output(output: str) -> object:
         return stripped
 
 
+def _resolve_skill_command(skill_dir: Path, metadata: dict) -> tuple[list[str] | None, str]:
+    command = str(metadata.get("command") or "./run.sh").strip() or "./run.sh"
+    command_parts = command.split()
+    if not command_parts:
+        return None, "skill command missing"
+    for part in command_parts:
+        if part.startswith("/") or ".." in Path(part).parts:
+            return None, "skill command must stay inside the skill directory"
+    try:
+        skill_root = skill_dir.resolve()
+    except OSError:
+        return None, "skill command missing"
+
+    def _safe_file(candidate: Path) -> Path | None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(skill_root) or not resolved.is_file():
+            return None
+        return resolved
+
+    first = command_parts[0]
+    if first in {"python3", "python"}:
+        if len(command_parts) < 2:
+            return None, "skill command missing"
+        script = _safe_file(skill_dir / command_parts[1])
+        if script is None:
+            return None, "skill command missing"
+        relative_script = "./" + script.relative_to(skill_root).as_posix()
+        return [first, relative_script, *command_parts[2:]], ""
+
+    raw_candidate = skill_dir / (first[2:] if first.startswith("./") else first)
+    executable = _safe_file(raw_candidate)
+    if executable is not None:
+        relative_executable = "./" + executable.relative_to(skill_root).as_posix()
+        if executable.suffix == ".py":
+            return ["python3", relative_executable, *command_parts[1:]], ""
+        return [relative_executable, *command_parts[1:]], ""
+
+    fallback_sh = _safe_file(skill_dir / "run.sh")
+    if fallback_sh is not None:
+        return ["./run.sh", *command_parts[1:]], ""
+    fallback_py = _safe_file(skill_dir / "run.py")
+    if fallback_py is not None:
+        return ["python3", "./run.py", *command_parts[1:]], ""
+    return None, "skill command missing"
+
+
+def _read_bounded_stream(stream, chunks: list[bytes], truncated: list[bool], limit: int) -> None:
+    total = 0
+    try:
+        while True:
+            data = os.read(stream.fileno(), 8192)
+            if not data:
+                break
+            if total >= limit:
+                truncated[0] = True
+                continue
+            remaining = limit - total
+            if len(data) > remaining:
+                chunks.append(data[:remaining])
+                total = limit
+                truncated[0] = True
+            else:
+                chunks.append(data)
+                total += len(data)
+    except OSError:
+        pass
+
+
+def _kill_skill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _execute_skill_process(
+    command_parts: list[str],
+    cwd: Path,
+    env: dict,
+    stdin_text: str | None,
+    timeout: float,
+) -> tuple[int, bytes, bytes, bool, bool, bool]:
+    proc = subprocess.Popen(
+        command_parts,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        close_fds=True,
+    )
+    limit = SKILL_OUTPUT_MAX_BYTES
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    stdout_truncated = [False]
+    stderr_truncated = [False]
+    stdout_reader = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stdout, stdout_chunks, stdout_truncated, limit),
+        daemon=True,
+    )
+    stderr_reader = threading.Thread(
+        target=_read_bounded_stream,
+        args=(proc.stderr, stderr_chunks, stderr_truncated, limit),
+        daemon=True,
+    )
+
+    def _write_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write((stdin_text or "").encode("utf-8"))
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    writer_thread = None
+    if stdin_text is not None:
+        writer_thread = threading.Thread(target=_write_stdin, daemon=True)
+        writer_thread.start()
+    stdout_reader.start()
+    stderr_reader.start()
+    timed_out = False
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_skill_process_group(proc)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+    finally:
+        if writer_thread is not None:
+            writer_thread.join(timeout=2)
+        stdout_reader.join(timeout=2)
+        stderr_reader.join(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+    returncode = proc.returncode if proc.returncode is not None else -1
+    return (
+        returncode,
+        b"".join(stdout_chunks),
+        b"".join(stderr_chunks),
+        stdout_truncated[0],
+        stderr_truncated[0],
+        timed_out,
+    )
+
+
+def _decode_bounded_output(data: bytes, truncated: bool) -> str:
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text += "\n...[skill output truncated]\n"
+    return text
+
+
 def _run_skill(skill_name: str, params: dict | None = None) -> dict:
     params = params or {}
     skill_dir = _find_skill_dir(skill_name)
@@ -390,72 +774,66 @@ def _run_skill(skill_name: str, params: dict | None = None) -> dict:
 
     skill_md = skill_dir / "SKILL.md"
     metadata = _parse_frontmatter(_read_instruction(skill_md))
-    command = metadata.get("command") or "./run.sh"
     input_format = (metadata.get("input_format") or "stdin").lower()
-    timeout_raw = metadata.get("timeout") or "60"
+    timeout_raw = metadata.get("timeout") or str(SKILL_DEFAULT_TIMEOUT_SECONDS)
     try:
-        timeout = max(1, int(float(timeout_raw)))
+        timeout = float(timeout_raw)
     except Exception:
-        timeout = 60
+        timeout = SKILL_DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(timeout):
+        timeout = SKILL_DEFAULT_TIMEOUT_SECONDS
+    timeout = max(1.0, min(timeout, float(SKILL_TIMEOUT_MAX_SECONDS)))
 
-    command_parts = command.split() if command else ["./run.sh"]
-    command_path = command_parts[0]
-    if command_path.startswith("./"):
-        executable = skill_dir / command_path[2:]
-    elif command_path.startswith("/"):
-        executable = Path(command_path)
-    else:
-        executable = skill_dir / command_path
-    if not executable.exists():
-        if (skill_dir / "run.sh").exists():
-            command = "./run.sh"
-            command_parts = ["./run.sh"]
-        elif (skill_dir / "run.py").exists():
-            command = "python3 ./run.py"
-            command_parts = ["python3", "./run.py"]
-        else:
-            return {"status": "error", "error": "skill command missing", "skill": skill_name, "path": str(skill_dir)}
-    elif executable.suffix == ".py" and command_parts[0] != "python3":
-        command_parts = ["python3", f"./{executable.name}", *command_parts[1:]]
-    elif not command_parts[0].startswith(("/", "./")) and (skill_dir / command_parts[0]).exists():
-        command_parts[0] = f"./{command_parts[0]}"
+    command_parts, command_error = _resolve_skill_command(skill_dir, metadata)
+    if not command_parts:
+        return {
+            "status": "error",
+            "error": command_error or "skill command missing",
+            "skill": skill_name,
+            "path": str(skill_dir),
+        }
 
-    stdin = None
     env = os.environ.copy()
+    stdin_text = None
     if input_format == "env":
         env = _skill_env(params)
     else:
-        stdin = json.dumps(params, ensure_ascii=False)
+        try:
+            stdin_text = json.dumps(params, ensure_ascii=False)
+        except Exception as exc:
+            return {"status": "error", "error": str(exc), "skill": skill_name, "path": str(skill_dir)}
 
     try:
-        completed = subprocess.run(
+        skill_root = skill_dir.resolve()
+        returncode, stdout_bytes, stderr_bytes, stdout_trunc, stderr_trunc, timed_out = _execute_skill_process(
             command_parts,
-            cwd=str(skill_dir),
-            input=stdin,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            env=env,
+            skill_root,
+            env,
+            stdin_text,
+            timeout,
         )
-    except subprocess.TimeoutExpired as exc:
+    except Exception as exc:
+        return {"status": "error", "error": str(exc), "skill": skill_name, "path": str(skill_dir)}
+
+    stdout_text = _decode_bounded_output(stdout_bytes, stdout_trunc)
+    stderr_text = _decode_bounded_output(stderr_bytes, stderr_trunc).strip()
+    if timed_out:
         return {
             "status": "error",
             "error": "skill timeout",
             "skill": skill_name,
             "timeout": timeout,
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or "",
+            "stdout": stdout_text,
+            "stderr": stderr_text,
         }
-    except Exception as exc:
-        return {"status": "error", "error": str(exc), "skill": skill_name, "path": str(skill_dir)}
 
     result = {
-        "status": "success" if completed.returncode == 0 else "error",
+        "status": "success" if returncode == 0 else "error",
         "skill": skill_name,
         "path": str(skill_dir),
-        "returncode": completed.returncode,
-        "stdout": _decode_skill_output(completed.stdout),
-        "stderr": completed.stderr.strip(),
+        "returncode": returncode,
+        "stdout": _decode_skill_output(stdout_text),
+        "stderr": stderr_text,
     }
     if isinstance(result["stdout"], dict):
         result.update(result["stdout"])
@@ -502,7 +880,13 @@ def execute_local_tool(name: str, args: str) -> dict:
             return {"status": "error", "error": "call_skill requires skill_name", "args": params}
         return _run_skill(str(skill_name), params)
 
+    if _find_skill_dir(tool_name) is None:
+        return {"status": "error", "error": f"unknown tool: {tool_name}", "args": params}
     return _run_skill(tool_name, params)
+
+
+async def execute_local_tool_async(name: str, args: str) -> dict:
+    return await asyncio.to_thread(execute_local_tool, name, args)
 
 
 def _load_contract_context() -> str:
@@ -559,7 +943,7 @@ def write_startup_diagnostics() -> None:
         "gateway_cmd": GATEWAY_CMD,
     }
     try:
-        DEBUG_STARTUP_PATH.write_text(json.dumps(diagnostics, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_private_text(DEBUG_STARTUP_PATH, json.dumps(diagnostics, indent=2, ensure_ascii=False))
     except Exception:
         pass
 
@@ -758,7 +1142,7 @@ def _build_orchestrated_question(question: str) -> str:
         f"{question}"
     )
     try:
-        DEBUG_CONTEXT_PATH.write_text(outbound, encoding="utf-8")
+        write_private_text(DEBUG_CONTEXT_PATH, outbound)
     except Exception:
         pass
     return outbound
@@ -909,6 +1293,118 @@ def _product_or_treatment_advice_text(content: str) -> bool:
     ))
 
 
+_MONTH_NUMBERS = {
+    "gener": 1, "enero": 1, "january": 1, "jan": 1,
+    "febrer": 2, "febrero": 2, "february": 2, "feb": 2,
+    "marc": 3, "marzo": 3, "march": 3, "mar": 3,
+    "abril": 4, "april": 4, "apr": 4,
+    "maig": 5, "mayo": 5, "may": 5,
+    "juny": 6, "junio": 6, "june": 6, "jun": 6,
+    "juliol": 7, "julio": 7, "july": 7, "jul": 7,
+    "agost": 8, "agosto": 8, "august": 8, "aug": 8,
+    "setembre": 9, "septiembre": 9, "setiembre": 9, "september": 9, "sep": 9, "sept": 9,
+    "octubre": 10, "october": 10, "oct": 10,
+    "novembre": 11, "noviembre": 11, "november": 11, "nov": 11,
+    "desembre": 12, "diciembre": 12, "december": 12, "dec": 12,
+}
+
+
+def _extract_observed_at(content: str, now: dt.datetime | None = None) -> str | None:
+    """Parse an explicit observation date/time from a farmer reply."""
+    text = _normalize_intent_text(content)
+    if not text or not text.strip():
+        return None
+    current = now or dt.datetime.now().astimezone()
+    if current.tzinfo is None:
+        current = current.astimezone()
+
+    observed_date = None
+    match = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+    if match:
+        try:
+            observed_date = dt.date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            observed_date = None
+    if observed_date is None:
+        match = re.search(r"\b(\d{1,2})\s+de\s+([a-z]+)\b", text)
+        if match and match.group(2) in _MONTH_NUMBERS:
+            try:
+                observed_date = dt.date(current.year, _MONTH_NUMBERS[match.group(2)], int(match.group(1)))
+            except ValueError:
+                observed_date = None
+        if observed_date is None:
+            match = re.search(r"\b([a-z]+)\s+(\d{1,2})\b", text)
+            if match and match.group(1) in _MONTH_NUMBERS:
+                try:
+                    observed_date = dt.date(current.year, _MONTH_NUMBERS[match.group(1)], int(match.group(2)))
+                except ValueError:
+                    observed_date = None
+
+    relative_day = None
+    if any(term in text for term in ("abans d ahir", "abans-dahir", "anteayer", "day before yesterday")):
+        relative_day = -2
+    elif any(term in text for term in ("ahir", "ayer", "yesterday", "anit", "anoche", "last night")):
+        relative_day = -1
+    elif any(term in text for term in (
+        "avui", "hoy", "today", "aquest mati", "aquesta tarda", "aquest vespre",
+        "esta manana", "esta tarde", "esta noche", "this morning", "this afternoon",
+        "this evening", "tonight",
+    )):
+        relative_day = 0
+    if observed_date is None and relative_day is not None:
+        observed_date = (current + dt.timedelta(days=relative_day)).date()
+    if observed_date is None:
+        return None
+
+    hour = minute = None
+    match = re.search(r"\b([01]?\d|2[0-3])[:.h]([0-5]\d)\b", text)
+    if match:
+        hour, minute = int(match.group(1)), int(match.group(2))
+    else:
+        match = re.search(r"\b(?:a les|a las|at)\s+(\d{1,2})(?:\s*(am|pm))?\b", text)
+        if match:
+            hour, minute = int(match.group(1)), 0
+            suffix = match.group(2)
+            if suffix == "pm" and hour < 12:
+                hour += 12
+            elif suffix == "am" and hour == 12:
+                hour = 0
+        else:
+            match = re.search(r"\b(\d{1,2})\s*(am|pm)\b", text)
+            if match:
+                hour, minute = int(match.group(1)), 0
+                if match.group(2) == "pm" and hour < 12:
+                    hour += 12
+                elif match.group(2) == "am" and hour == 12:
+                    hour = 0
+    if hour is None:
+        if any(term in text for term in ("mati", "morning", "manana")):
+            hour, minute = 7, 0
+        elif any(term in text for term in ("tarda", "afternoon")):
+            hour, minute = 15, 0
+        elif any(term in text for term in ("vespre", "evening")):
+            hour, minute = 18, 0
+        elif any(term in text for term in ("nit", "night", "anoche", "anit")):
+            hour, minute = 21, 0
+        elif any(term in text for term in ("migdia", "mediodia", "noon")):
+            hour, minute = 12, 0
+    if hour is None:
+        if observed_date == current.date():
+            hour, minute = current.hour, current.minute
+        else:
+            hour, minute = 12, 0
+    if not 0 <= hour <= 23 or minute is None or not 0 <= minute <= 59:
+        return None
+    try:
+        observed = current.replace(
+            year=observed_date.year, month=observed_date.month, day=observed_date.day,
+            hour=hour, minute=minute, second=0, microsecond=0,
+        )
+    except ValueError:
+        return None
+    return observed.isoformat()
+
+
 def _proposal_decision_params(content: str) -> dict | None:
     lower = _normalize_intent_text(content)
     match = re.search(r"\bpf[\s_-]?(\d+)\b", lower, re.IGNORECASE)
@@ -960,11 +1456,15 @@ def _proposal_decision_params(content: str) -> dict | None:
     # A negated acceptance intentionally matches both accepted and rejected;
     # conflicting cues likewise fail closed and require one clarification.
     decision = matched[0] if len(matched) == 1 else ""
-    return {
+    params = {
         "proposal_id": int(match.group(1)),
         "decision": decision,
-        "note": content if decision == "corrected" else "",
+        "note": content if decision else "",
     }
+    observed_at = _extract_observed_at(content)
+    if observed_at:
+        params["observed_at"] = observed_at
+    return params
 
 
 # Affirmative and negative answers, and the observations a proactive question
@@ -972,7 +1472,7 @@ def _proposal_decision_params(content: str) -> dict | None:
 _ANSWER_WORDS = frozenset((
     "si", "yes", "yep", "no", "nope", "cap", "ninguna", "none",
     "mullat", "mullats", "mullada", "mullades", "moja", "mojado", "mojados",
-    "mojada", "mojadas", "wet", "dry", "sec", "seca", "seco",
+    "mojada", "mojadas", "humides", "humedas", "wet", "dry", "sec", "seca", "seco",
     "net", "neta", "limpio", "limpia", "clean",
     "simptoma", "simptomes", "sintoma", "sintomas", "symptom", "symptoms",
     "taca", "taques", "mancha", "manchas", "spot", "spots",
@@ -1006,26 +1506,53 @@ def _looks_like_answer_text(content: str) -> bool:
 
 
 def _leaf_wetness_answer(content: str) -> bool | None:
-    """Interpret a direct answer to the board's wet-leaf question."""
+    """Interpret a direct answer to the board's wet-leaf question.
+
+    Negation anywhere in the reply (including trailing forms such as
+    "mullat? no") is not-wet. Mixed wet and dry claims or negated dry claims
+    fail closed to ``None`` so no false-positive wet evidence is returned.
+    """
     lower = _normalize_intent_text(content)
     flattened = " ".join(re.sub(r"[^a-z0-9]+", " ", lower).split())
-    words = set(flattened.split())
-    dry = {
+    if not flattened:
+        return None
+    dry_tokens = {
         "dry", "sec", "secs", "seca", "seques", "seco", "secos", "secas",
     }
-    wet = {
+    wet_tokens = {
         "wet", "mullat", "mullats", "mullada", "mullades",
         "mojado", "mojados", "mojada", "mojadas", "humides", "humedas",
     }
-    if words & dry:
-        return False
-    if re.search(
-        r"\b(no|not)\b.{0,24}\b(wet|mullat|mullats|mullada|mullades|mojado|mojados|mojada|mojadas)\b",
-        flattened,
-    ):
-        return False
-    if words & wet:
+    negation_pattern = (
+        r"\b(?:no|not|nope|ni|never|nunca|mai|sense|sin|without|tampoc|tampoco)\b"
+    )
+
+    def found(tokens: set[str]) -> list[str]:
+        return [
+            token for token in sorted(tokens, key=len, reverse=True)
+            if re.search(rf"\b{re.escape(token)}\b", flattened)
+        ]
+
+    def negated_before(tokens: list[str]) -> bool:
+        if not tokens:
+            return False
+        alternation = "|".join(re.escape(token) for token in tokens)
+        pattern = rf"{negation_pattern}.{{0,48}}\b(?:{alternation})\b"
+        return re.search(pattern, flattened) is not None
+
+    wet_found = found(wet_tokens)
+    dry_found = found(dry_tokens)
+    if wet_found and dry_found:
+        return None
+    if wet_found:
+        if re.search(negation_pattern, flattened):
+            return False
         return True
+    if dry_found:
+        # Negated dryness ("no estan seques") is ambiguous, not proof of wet.
+        if negated_before(dry_found):
+            return None
+        return False
     if flattened in {"si", "yes", "correcte", "correcto", "correct"}:
         return True
     if flattened in {"no", "nope"}:
@@ -1045,6 +1572,7 @@ def _pending_proposal_awaiting_answer() -> dict | None:
     result = _run_skill("proactive-field-agent", {
         "repo_path": str(GOIDANICH_REPO_PATH),
         "mode": "next_proposal",
+        "only_notified": True,
     })
     payload = _skill_payload(result)
     proposal = payload.get("proposal")
@@ -1113,7 +1641,7 @@ def _proactive_preflight(question: str) -> dict | None:
         wet = _leaf_wetness_answer(question)
         if wet is None or "same_day_canopy_check" not in options:
             return False
-        call({
+        decision_params = {
             **base,
             "mode": "record_decision",
             "proposal_id": context.get("proposal_id"),
@@ -1122,7 +1650,11 @@ def _proactive_preflight(question: str) -> dict | None:
             "leaf_wet": wet,
             "note": question,
             "source": "farmer",
-        })
+        }
+        observed_at = _extract_observed_at(question)
+        if observed_at:
+            decision_params["observed_at"] = observed_at
+        call(decision_params)
         return True
 
     base = {"repo_path": str(GOIDANICH_REPO_PATH), "notify": False}
@@ -1408,7 +1940,14 @@ def _direct_rot_clarification_response(question: str) -> PicoResponse | None:
     return response
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+_WS_CONNECTION_ERRORS = (
+    (
+        websockets.exceptions.ConnectionClosed,
+        websockets.exceptions.ConnectionClosedError,
+    )
+    if websockets is not None and hasattr(websockets, "exceptions")
+    else ()
+) + (OSError,)
 
 
 class PicoclawAgent:
@@ -1419,6 +1958,8 @@ class PicoclawAgent:
         token: str | None = None,
         timeout: float = 120.0,
     ):
+        self._host     = host
+        self._port     = port
         self.ws_base   = f"ws://{host}:{port}/pico/ws"
         self._token    = token
         self.timeout   = timeout
@@ -1433,9 +1974,27 @@ class PicoclawAgent:
         return _load_pico_token()
 
     async def _ensure_connected(self):
-        if self._ws is not None and not self._ws.closed:
+        if self._ws is not None and not getattr(self._ws, "closed", False):
             return
-        await ensure_gateway_running()
+        was_running = gateway_running(self._host, self._port)
+        if not await ensure_gateway_running(self._host, self._port):
+            raise RuntimeError(f"picoClaw gateway is not running on {self._host}:{self._port}")
+        if websockets is None:
+            raise RuntimeError("websockets package is required to connect to the picoClaw gateway")
+        deadline = time.monotonic() + (0.0 if was_running else GATEWAY_VERIFY_TIMEOUT_SECONDS)
+        verified = False
+        while True:
+            verified = await asyncio.to_thread(gateway_identity_verified, self._host, self._port)
+            if verified:
+                break
+            if was_running or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(GATEWAY_VERIFY_DELAY)
+        if not verified:
+            raise RuntimeError(
+                "refusing to send Pico gateway credentials to an unverified listener on "
+                f"{self._host}:{self._port}"
+            )
         self._session_id = str(uuid.uuid4())
         url     = f"{self.ws_base}?session_id={self._session_id}"
         headers = {"Authorization": f"Bearer {self.token}"}
@@ -1443,7 +2002,7 @@ class PicoclawAgent:
         logger.info("Connected session=%s", self._session_id)
 
     async def close(self):
-        if self._ws and not self._ws.closed:
+        if self._ws and not getattr(self._ws, "closed", False):
             await self._ws.close()
         self._ws = None
 
@@ -1452,7 +2011,7 @@ class PicoclawAgent:
         session_id = self._session_id
         response   = PicoResponse()
 
-        proactive = _proactive_preflight(question)
+        proactive = await asyncio.to_thread(_proactive_preflight, question)
         outbound = _build_orchestrated_question(question)
         if proactive:
             response.tool_calls.extend(proactive["tool_calls"])
@@ -1520,7 +2079,7 @@ class PicoclawAgent:
                             )
                             response.text = _STUCK_REPLY
                             break
-                        tool_result = execute_local_tool(tool_call.name, tool_call.args)
+                        tool_result = await execute_local_tool_async(tool_call.name, tool_call.args)
                         tool_result_text = json.dumps(tool_result, ensure_ascii=False, indent=2)
                         logger.info("Tool result %s: %s", tool_call.name, tool_result_text[:400])
                         await ws.send(json.dumps({
@@ -1575,14 +2134,14 @@ class PicoclawAgent:
         on_tool_call=None,  # async callable(ToolCall)
     ) -> PicoResponse:
         async with self._lock:
-            clarification_response = _direct_rot_clarification_response(question)
+            clarification_response = await asyncio.to_thread(_direct_rot_clarification_response, question)
             if clarification_response:
                 if on_tool_call:
                     for tool_call in clarification_response.tool_calls:
                         await on_tool_call(tool_call)
                 return clarification_response
 
-            direct_response = _direct_vineyard_plot_response(question)
+            direct_response = await asyncio.to_thread(_direct_vineyard_plot_response, question)
             if direct_response:
                 if on_tool_call:
                     for tool_call in direct_response.tool_calls:
@@ -1596,21 +2155,158 @@ class PicoclawAgent:
                 except asyncio.TimeoutError:
                     logger.warning("Timeout (%ss)", self.timeout)
                     return PicoResponse()
-                except (
-                    websockets.exceptions.ConnectionClosed,
-                    websockets.exceptions.ConnectionClosedError,
-                    OSError,
-                ) as e:
-                    logger.warning("Connection closed (%s): %s",
-                                   'reconnecting' if attempt == 0 else 'give up', e)
-                    self._ws = None
-                    if attempt > 0:
-                        return PicoResponse()
                 except Exception as e:
+                    if isinstance(e, _WS_CONNECTION_ERRORS) and not isinstance(e, RuntimeError):
+                        logger.warning("Connection closed (%s): %s",
+                                       'reconnecting' if attempt == 0 else 'give up', e)
+                        self._ws = None
+                        if attempt > 0:
+                            return PicoResponse()
+                        continue
                     logger.error("Exception: %s", e)
                     self._ws = None
                     return PicoResponse()
         return PicoResponse()
+
+
+def _load_gateway_pid_info() -> dict:
+    try:
+        data = json.loads(_read_regular_text(PID_FILE_PATH, 65536))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_process_looks_like_gateway(pid: int) -> bool:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return True
+    try:
+        cmdline = _read_regular_text(proc_root / str(pid) / "cmdline", 8192)
+    except Exception:
+        cmdline = ""
+    if "picoclaw" in cmdline.replace("\x00", " ").lower():
+        return True
+    try:
+        comm = _read_regular_text(proc_root / str(pid) / "comm", 1024).strip().lower()
+    except Exception:
+        comm = ""
+    return "picoclaw" in comm
+
+
+def _fetch_health_pid(host: str, port: int, timeout: float = 1.5) -> int | None:
+    url = f"http://{host}:{port}/health"
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            if getattr(response, "status", None) != 200:
+                return None
+            body = response.read(4096)
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("status", "")).lower() != "ok":
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, bool):
+        return None
+    try:
+        parsed = int(pid)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _pid_owns_listening_socket(pid: int, port: int) -> bool | None:
+    proc_root = Path("/proc")
+    net_paths = [proc_root / "net" / "tcp", proc_root / "net" / "tcp6"]
+    if not any(path.exists() for path in net_paths):
+        return None
+    port_hex = f"{int(port):04X}"
+    inodes = set()
+    readable = False
+    for path in net_paths:
+        try:
+            lines = _read_regular_text(path, 1024 * 1024).splitlines()
+        except Exception:
+            continue
+        readable = True
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 10:
+                continue
+            local, state, inode = fields[1], fields[3], fields[9]
+            if state != "0A" or ":" not in local:
+                continue
+            if local.rsplit(":", 1)[1].upper() != port_hex:
+                continue
+            if inode and inode != "0":
+                inodes.add(inode)
+    if not readable:
+        return None
+    if not inodes:
+        return False
+    try:
+        fds = list((proc_root / str(pid) / "fd").iterdir())
+    except Exception:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target[8:-1] in inodes:
+            return True
+    return False
+
+
+def gateway_identity_verified(
+    host: str = GATEWAY_HOST,
+    port: int = GATEWAY_PORT,
+    timeout: float = 1.5,
+) -> bool:
+    info = _load_gateway_pid_info()
+    raw_pid = info.get("pid")
+    if isinstance(raw_pid, bool):
+        return False
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    recorded_port = info.get("port")
+    if recorded_port not in (None, "", 0):
+        try:
+            if int(recorded_port) != int(port):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if not _pid_alive(pid):
+        return False
+    if not _pid_process_looks_like_gateway(pid):
+        return False
+    if _fetch_health_pid(host, port, timeout) != pid:
+        return False
+    owner = _pid_owns_listening_socket(pid, port)
+    if owner is False:
+        return False
+    return True
 
 
 def gateway_running(host: str = GATEWAY_HOST, port: int = GATEWAY_PORT) -> bool:
@@ -1628,16 +2324,19 @@ async def ensure_gateway_running(host: str = GATEWAY_HOST, port: int = GATEWAY_P
     if not cmd:
         return False
     try:
-        GATEWAY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        log = open(GATEWAY_LOG_PATH, "ab", buffering=0)
-        subprocess.Popen(
-            cmd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            cwd="/root" if Path("/root").exists() else None,
-            close_fds=True,
-        )
+        ensure_private_dir(GATEWAY_LOG_PATH.parent)
+        log = open_private_append(GATEWAY_LOG_PATH)
+        try:
+            subprocess.Popen(
+                cmd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                cwd="/root" if Path("/root").exists() else None,
+                close_fds=True,
+            )
+        finally:
+            log.close()
     except Exception as exc:
         logger.error("Failed to start picoClaw gateway: %s", exc)
         return False

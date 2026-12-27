@@ -1,6 +1,7 @@
 """Synthetic evidence-integrity checks; no hardware or external services."""
 
 import datetime as dt
+import json
 import random
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "research_agent"))
 import analyses as a
+import engine
 
 
 START = dt.date(2020, 1, 1)
@@ -153,6 +155,123 @@ class TemporalAssociationTest(unittest.TestCase):
     def test_large_lag_search_is_bounded(self):
         with self.assertRaises(ValueError):
             association(series([]), series([]), lags=list(range(1000)))
+
+
+class OrderingAndFiniteValueTest(unittest.TestCase):
+    def test_reverse_and_shuffled_jsonl_are_ordered_before_level_shift(self):
+        values = [1.0] * 15 + [10.0] * 15
+        records = [
+            {"day": (START + dt.timedelta(days=index)).isoformat(), "value": value}
+            for index, value in enumerate(values)
+        ]
+        orders = [list(reversed(records))]
+        shuffled = list(records)
+        random.Random(4).shuffle(shuffled)
+        orders.append(shuffled)
+        with tempfile.TemporaryDirectory() as directory:
+            for index, ordered in enumerate(orders):
+                path = Path(directory) / f"order_{index}.jsonl"
+                path.write_text(
+                    "\n".join(json.dumps(record) for record in ordered) + "\n",
+                    encoding="utf-8",
+                )
+                finding = a.level_shift({"now": NOW, "params": {
+                    "source": {"kind": "journal", "path": str(path)},
+                    "key": "value",
+                }})
+                self.assertEqual(finding["verdict"], "material_unresolved")
+                self.assertGreater(finding["metrics"]["shift"], 0)
+                self.assertEqual(finding["headline"]["direction"], "up")
+
+    def test_non_finite_inputs_are_rejected_and_output_is_strict_json(self):
+        for value in (float("nan"), float("inf"), float("-inf"), "nan", "inf"):
+            self.assertIsNone(engine.as_float(value))
+        self.assertEqual(engine.as_float("1.5"), 1.5)
+        wall = a.wall_test([10] * 20 + [100] * 25 + [50] * 5 + [float("inf"), float("nan")])
+        self.assertTrue(wall["is_wall"])
+        self.assertEqual(wall["top"], 100)
+        text = engine.json_text({
+            "a": float("nan"), "b": float("inf"), "c": [1, float("-inf")],
+        })
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        parsed = json.loads(
+            text, parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)),
+        )
+        self.assertEqual(parsed, {"a": None, "b": None, "c": [1, None]})
+
+    def test_source_disagreement_with_nan_stays_finite(self):
+        records = lambda offset: [
+            {"day": (START + dt.timedelta(days=index)).isoformat(),
+             "value": float("nan") if offset and index == 0 else index + offset}
+            for index in range(20)
+        ]
+        primary = records(0)
+        primary[0]["value"] = float("nan")
+        finding = a.source_disagreement({
+            "now": NOW, "params": {
+                "primary": {"kind": "inline", "records": primary},
+                "reference": {"kind": "inline", "records": records(0)},
+                "key": "value", "time_key": "day", "tolerance": 0.5,
+            },
+        })
+        self.assertTrue(all(
+            not isinstance(value, float) or value == value
+            for value in finding["metrics"].values()
+        ))
+        text = engine.json_text(finding["metrics"])
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        json.loads(text, parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)))
+
+    def test_journal_reader_rejects_non_finite_json_literals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.jsonl"
+            path.write_text(
+                '{"day": "2020-01-01", "value": 1}\n'
+                '{"day": "2020-01-02", "value": NaN}\n'
+                '{"day": "2020-01-03", "value": Infinity}\n'
+                '{"day": "2020-01-04", "value": 2}\n',
+                encoding="utf-8",
+            )
+            records = a.read_journal(path)
+            self.assertEqual([record["value"] for record in records], [1, 2])
+
+    def test_journal_window_reports_truncation_and_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.jsonl"
+            lines = [
+                f'{{"timestamp": "2020-01-{index + 1:02d}T00:00:00+00:00", "value": {index}}}'
+                for index in range(20)
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            full, truncated = a.read_journal_window(path)
+            self.assertFalse(truncated)
+            self.assertEqual(len(full), 20)
+            tail, truncated = a.read_journal_window(path, max_bytes=len(lines[0]) * 4 + 5)
+            self.assertTrue(truncated)
+            self.assertLess(len(tail), 20)
+            self.assertGreater(len(tail), 0)
+
+    def test_load_window_records_is_time_bounded_for_sqlite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.db"
+            connection = sqlite3.connect(path)
+            connection.execute("CREATE TABLE readings(day TEXT, value REAL)")
+            connection.executemany("INSERT INTO readings VALUES(?,?)", [
+                ((START + dt.timedelta(days=index)).isoformat(), index)
+                for index in range(1, 200)
+            ])
+            connection.commit()
+            connection.close()
+            records, truncated = a.load_window_records({}, {
+                "kind": "sqlite", "path": str(path), "table": "readings",
+                "columns": ["value"], "time_column": "day",
+            }, dt.date(2020, 1, 5), dt.date(2020, 1, 10))
+            self.assertFalse(truncated)
+            self.assertEqual(len(records), 6)
+            self.assertEqual(records[0]["value"], 4)
+            self.assertEqual(records[-1]["value"], 9)
 
 
 class CatalogueIntegrityTest(unittest.TestCase):

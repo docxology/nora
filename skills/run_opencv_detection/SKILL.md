@@ -58,7 +58,7 @@ inference.
 - **Features**:
   - Returns class IDs only (consistent with original run_yolo skill)
   - Simplified JSON output format
-  - Deterministic test detection when no image available
+  - Returns `status: "error"` and exits nonzero when the image is missing or unreadable, or when OpenCV is unavailable
   - Lower computational overhead
 - **Use when**: Existing tasks expect the original class_id-only format
 
@@ -70,6 +70,8 @@ inference.
   - Consistent results for reproducible testing
   - Useful for validating detection pipelines
   - No actual image processing required
+  - The only mode that returns synthetic detections; enhanced/standard modes
+    never substitute synthetic fixtures for a missing image or failed OpenCV call
 
 ## Implementation Details
 
@@ -134,7 +136,7 @@ Based on COCO dataset mapping (subset):
     }
   ],
   "count": 1,
-  "model_used": "opencv_contour_analysis",
+  "model_used": "opencv_contour_analysis_enhanced",
   "framework": "OpenCV + NumPy",
   "image_width": 320,
   "image_height": 240,
@@ -155,7 +157,7 @@ Based on COCO dataset mapping (subset):
     }
   ],
   "count": 1,
-  "model_used": "opencv_contour_analysis",
+  "model_used": "opencv_contour_analysis_standard",
   "framework": "OpenCV + NumPy"
 }
 ```
@@ -173,7 +175,7 @@ Based on COCO dataset mapping (subset):
     }
   ],
   "count": 1,
-  "model_used": "test_deterministic",
+  "model_used": "test_deterministic_hash",
   "framework": "Deterministic Hash-based"
 }
 ```
@@ -198,9 +200,13 @@ This skill is already installed as part of the nano-os-agent system. No addition
 - ✅ Reliable detection workflow for agent learning tasks
 - ✅ Consistent JSON output format compatible with existing tasks
 - ✅ Semantic class names for better interpretability (enhanced mode)
-- ✅ Deterministic behavior for testing and development
-- ✅ Graceful degradation when images are not available
+- ✅ Deterministic behavior for testing and development (`mode: "test"`)
+- ✅ Accurate provenance: synthetic test fixtures are never labeled as OpenCV
 - ✅ Compatibility with nano-os-agent task system
+
+When an image is missing/unreadable, OpenCV is unavailable, or contour analysis
+raises an error in enhanced/standard mode, the skill emits a JSON error object
+with `status: "error"` and exits nonzero rather than returning test detections.
 
 ## Why Keep OpenCV If Maix YOLO Works?
 

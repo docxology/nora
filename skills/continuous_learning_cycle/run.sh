@@ -43,59 +43,88 @@ def main():
             "adjustments": []
         }
         
+        if max_cycles < 1:
+            raise ValueError("max_cycles must be at least 1")
+
         # Run learning cycles
+        failed = False
+        successful_cycles = 0
+        partial_cycles = 0
         for cycle_num in range(1, max_cycles + 1):
             cycle_result = _run_learning_cycle(
                 cycle_num, width, height, model_path, confidence_threshold, cycle_id
             )
-            
-            if cycle_result["status"] != "success":
+            cycle_status = cycle_result.get("status")
+
+            if cycle_status not in ("success", "partial_success"):
+                failed = True
                 result = {
                     "status": "error",
                     "message": f"Cycle {cycle_num} failed: {cycle_result.get('message', 'Unknown error')}",
+                    "failed_cycle": cycle_num,
                     "partial_state": learning_state
                 }
                 break
-            
+
+            if cycle_status == "success":
+                successful_cycles += 1
+            else:
+                partial_cycles += 1
+
             # Update learning state
             learning_state["cycles_completed"] = cycle_num
-            learning_state["total_detections"] += cycle_result["detection_count"]
-            learning_state["detection_history"].append(cycle_result["detection_count"])
-            
+            detection_count = cycle_result.get("detection_count", 0) or 0
+            learning_state["total_detections"] += detection_count
+            if cycle_status == "success":
+                learning_state["detection_history"].append(detection_count)
+
             # Learn from this cycle
             cycle_learnings = _extract_learnings(cycle_result, learning_state)
             learning_state["learnings"].extend(cycle_learnings["learnings"])
             learning_state["adjustments"].extend(cycle_learnings["adjustments"])
-            
+
             # Adapt parameters for next cycle
             if cycle_num < max_cycles:  # Don't adapt after last cycle
                 adapted_threshold = _adapt_parameters(cycle_result, learning_state)
                 learning_state["confidence_threshold"] = adapted_threshold
                 learning_state["threshold_history"].append(adapted_threshold)
-            
+
             # Check if learning objective is met
             if _check_objective_met(learning_state, learning_objective):
                 result = {
                     "status": "objective_met",
                     "message": f"Learning objective '{learning_objective}' achieved after {cycle_num} cycles",
                     "final_state": learning_state,
-                    "recommendation": "Consider increasing learning objective or collecting more diverse data"
+                    "recommendation": "Consider increasing learning objective or collecting more diverse data",
+                    "partial_cycles": partial_cycles
                 }
                 break
-        
+
         # If we completed all cycles without meeting objective
-        if result["status"] == "error":  # Only set if not already set by objective met or error
-            result = {
-                "status": "cycle_complete",
-                "message": f"Completed {max_cycles} learning cycles",
-                "final_state": learning_state,
-                "next_action": "analyze_results_and_decide_next_steps"
-            }
-            
+        if not failed and result["status"] == "error":
+            if partial_cycles and successful_cycles == 0:
+                result = {
+                    "status": "partial_success",
+                    "message": f"Capture succeeded but inference failed in all {partial_cycles} cycle(s)",
+                    "final_state": learning_state,
+                    "partial_cycles": partial_cycles,
+                    "next_action": "check run_yolo model and backend configuration"
+                }
+            else:
+                result = {
+                    "status": "cycle_complete",
+                    "message": f"Completed {learning_state['cycles_completed']} learning cycles",
+                    "final_state": learning_state,
+                    "partial_cycles": partial_cycles,
+                    "next_action": "analyze_results_and_decide_next_steps"
+                }
+
     except Exception as e:
         result = {"status": "error", "message": str(e)}
-    
+
     print(json.dumps(result))
+    if result.get("status") in ("error", "failed", "partial_success"):
+        sys.exit(1)
 
 def _run_learning_cycle(cycle_num, width, height, model_path, threshold, cycle_id):
     """Run a single learning cycle: capture → process → learn"""
@@ -149,6 +178,8 @@ def _run_learning_cycle(cycle_num, width, height, model_path, threshold, cycle_i
 
 def _capture_image(width, height, image_path):
     """Capture image using maix.camera"""
+    cam = None
+    img = None
     try:
         # Import inside function to isolate potential issues
         from maix import camera, image
@@ -180,9 +211,11 @@ def _capture_image(width, height, image_path):
         return {"status": "error", "message": f"Image capture failed: {str(e)}"}
     finally:
         try:
-            del cam
-            del img
-        except:
+            if cam is not None:
+                del cam
+            if img is not None:
+                del img
+        except Exception:
             pass
 
 def _run_yolo_inference(image_path, model_path, threshold):
@@ -251,7 +284,7 @@ def _extract_learnings(cycle_result, learning_state):
     if status == "success":
         learnings.append(f"Cycle {cycle_num}: Successfully processed image, detected {detection_count} objects")
     elif status == "partial_success":
-        learnings.append(f"Cycle {cycle_num}: Image capture successful, YOLO processing deferred")
+        learnings.append(f"Cycle {cycle_num}: Image capture successful, YOLO inference failed: {cycle_result.get('yolo_error', 'unknown error')}")
     else:
         learnings.append(f"Cycle {cycle_num}: Cycle encountered errors: {cycle_result.get('message', 'Unknown')}")
     

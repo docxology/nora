@@ -10,6 +10,7 @@ called unexplained, never guessed at.
 """
 
 import datetime as dt
+import math
 
 MONTHS = {
     "ca": ("gener", "febrer", "març", "abril", "maig", "juny", "juliol", "agost",
@@ -335,6 +336,8 @@ def number(value, digits=0):
     try:
         value = float(value)
     except (TypeError, ValueError):
+        return "?"
+    if not math.isfinite(value):
         return "?"
     if digits == 0 or value == int(value):
         return str(int(round(value)))

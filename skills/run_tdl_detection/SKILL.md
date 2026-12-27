@@ -58,6 +58,24 @@ Or for capture+analyze pipeline:
 }
 ```
 
+## Parameters
+- `mode`, `image_path`, `capture` as above.
+- `model_path` is read and forwarded to both the inference and pipeline engines;
+  the default is `/root/cvitek-tdl-sdk-sg200x/cvimodel/scrfd_768_432_int8_1x.cvimodel`.
+  A missing model file returns `status: "error"` and exits nonzero before
+  invoking an engine.
+
+## Engine discovery and exit behavior
+- The Python wrapper is POSIX `sh` (no bash/BASH_SOURCE dependency).
+- Engines are looked up only as `run_tdl_inference.py` / `pipeline_analyze.py`
+  inside fixed `vision_npu` / `vision-npu` skill directories (installed skills
+  and `/root/.picoclaw/workspace/skills`). `SKILL_TDL_INFERENCE_ENGINE` /
+  `SKILL_TDL_PIPELINE_ENGINE` overrides are accepted only when they resolve to
+  an expected filename inside those directories, are not group/world writable,
+  and are owned by root or the current user; other values are ignored.
+- Missing engines/models, non-JSON engine output, engine timeouts and engine
+  error statuses emit JSON and exit nonzero.
+
 ## Known Limitations
 - YOLO object detection executables (sample_yolo, eval_yolov8, test_img_od) fail due to **ION OOM** - they try to allocate VPSS buffers at 1920×1080 which exceeds the 22MB ION carveout
 - Some executables (eval_yolov8, test_img_fdfr) hit `std::logic_error` due to argument handling

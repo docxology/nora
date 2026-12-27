@@ -3,8 +3,10 @@
 import datetime as dt
 import json
 import random
+import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -51,6 +53,126 @@ class ExperimentCase(unittest.TestCase):
         raised = experiments.scan_running_experiments(self.connection, self.context(now), {"max_lines": 5000})
         self.assertEqual(len(raised), 1)
         return raised[0], self.ask(raised[0], now), now
+
+
+class DailyConfirmationTest(ExperimentCase):
+    def daily_series(self, days=130, seed=7):
+        rng = random.Random(seed)
+        driver = [rng.gauss(50, 10) for _ in range(days)]
+        response = [driver[index - 1] if index else driver[0] for index in range(days)]
+        return driver, response
+
+    def params(self, driver_source, found_at, time_key="taken"):
+        return {
+            "driver": {"source": driver_source, "key": "a", "time_key": time_key,
+                       "label": "driver"},
+            "response": {"source": driver_source, "key": "b", "time_key": time_key,
+                         "label": "response"},
+            "step_seconds": 86400.0, "lag_steps": 1, "expected_rho": 0.8,
+            "required_pairs": 30, "found_at": found_at.isoformat(),
+        }
+
+    def test_subdaily_sqlite_confirmation_reads_time_filtered_rows(self):
+        driver, response = self.daily_series()
+        start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        database = self.root / "bench.db"
+        rows = []
+        for day in range(len(driver)):
+            for slot in range(288):
+                moment = start + dt.timedelta(days=day, minutes=5 * slot)
+                rows.append((moment.isoformat(), driver[day], response[day]))
+        with sqlite3.connect(database) as connection:
+            connection.execute("CREATE TABLE bench(taken TEXT, a REAL, b REAL)")
+            connection.executemany("INSERT INTO bench VALUES(?,?,?)", rows)
+        found_at = start + dt.timedelta(days=70, hours=23, minutes=59)
+        now = start + dt.timedelta(days=130)
+        source = {
+            "kind": "sqlite", "path": str(database), "table": "bench",
+            "columns": ["a", "b"], "time_column": "taken",
+        }
+        result = experiments.confirm_association({
+            "now": now, "params": self.params(source, found_at),
+        })
+        self.assertEqual(result["verdict"], engine.VERDICT_RESOLVED, result["metrics"])
+        self.assertEqual(result["metrics"]["new_pairs"], 30)
+
+    def test_subdaily_jsonl_confirmation_reads_time_filtered_rows(self):
+        driver, response = self.daily_series()
+        start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        path = self.root / "bench.jsonl"
+        lines = []
+        for day in range(len(driver)):
+            for slot in range(96):
+                moment = start + dt.timedelta(days=day, minutes=15 * slot)
+                lines.append(json.dumps({
+                    "taken": moment.isoformat(),
+                    "a": driver[day], "b": response[day],
+                }))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        found_at = start + dt.timedelta(days=70, hours=23, minutes=59)
+        now = start + dt.timedelta(days=130)
+        source = {"kind": "journal", "path": str(path)}
+        result = experiments.confirm_association({
+            "now": now, "params": self.params(source, found_at),
+        })
+        self.assertEqual(result["verdict"], engine.VERDICT_RESOLVED, result["metrics"])
+        self.assertEqual(result["metrics"]["new_pairs"], 30)
+
+    def test_daily_confirmation_waits_instead_of_deciding_on_todays_partial_day(self):
+        base = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        records = []
+        for day in range(31):
+            for hour in range(24):
+                moment = base + dt.timedelta(days=day, hours=hour)
+                records.append({
+                    "timestamp": moment.isoformat(),
+                    "a": float(day), "b": float(day),
+                })
+        records.append({
+            "timestamp": dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc).isoformat(),
+            "a": 31.0, "b": 31.0,
+        })
+        source = {"kind": "inline", "records": records, "time_column": "timestamp"}
+        params = self.params(source, dt.datetime(
+            2026, 1, 1, 12, tzinfo=dt.timezone.utc,
+        ), time_key="timestamp")
+        result = experiments.confirm_association({
+            "now": dt.datetime(2026, 2, 1, 0, 30, tzinfo=dt.timezone.utc),
+            "params": params,
+        })
+        self.assertEqual(result["verdict"], engine.VERDICT_INSUFFICIENT)
+        # Jan 2-31 are 30 complete days after the discovery; differencing and
+        # the one-day lag leave 28 aligned pairs. Including Feb 1's partial
+        # hour would make it 29 and let a partial day move the count.
+        self.assertEqual(result["metrics"]["new_pairs"], 28)
+
+
+class ScannerBoundTest(ExperimentCase):
+    def test_expired_deadline_stops_the_pair_scanner_without_writes(self):
+        now = self.write(self.series(80))
+        before = self.connection.total_changes
+        raised = experiments.scan_running_experiments(
+            self.connection, self.context(now),
+            {"max_lines": 5000, "deadline_monotonic": time.monotonic() - 1},
+        )
+        self.assertEqual(raised, [])
+        self.assertEqual(self.connection.total_changes, before)
+
+    def test_a_closed_timed_pair_is_not_rewritten_by_the_scanner(self):
+        now = self.write(self.series(80))
+        raised = experiments.scan_running_experiments(
+            self.connection, self.context(now), {"max_lines": 5000},
+        )
+        self.assertEqual(len(raised), 1)
+        engine.mark_question(
+            self.connection, raised[0]["id"], status=engine.QUESTION_CLOSED,
+        )
+        before = self.connection.total_changes
+        again = experiments.scan_running_experiments(
+            self.connection, self.context(now), {"max_lines": 5000},
+        )
+        self.assertEqual(again, [])
+        self.assertEqual(self.connection.total_changes, before)
 
 
 class SearchTest(ExperimentCase):

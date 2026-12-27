@@ -26,3 +26,7 @@ Lightweight I2C environmental probe for vineyard or lab deployments.
 This is a generic board-compatible probe. It checks for `i2cget`/`i2cdetect`,
 tries a simple read, and returns compact JSON. For a known sensor, promote a
 dedicated skill with the correct conversion formula.
+
+`bus` must look like `/dev/i2c-1` (or a bus number) and `address` like `0x44`;
+other values are rejected. Missing `i2c-tools` returns `status: "error"` and a
+failed read returns `status: "offline"` with a bus scan; both exit nonzero.

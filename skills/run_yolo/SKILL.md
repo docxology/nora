@@ -22,6 +22,18 @@ parameters:
   - name: backend
     type: string
     default: maix
+  - name: capture
+    type: boolean
+    default: false
+  - name: width
+    type: integer
+    default: 320
+  - name: height
+    type: integer
+    default: 240
+  - name: iou
+    type: number
+    default: 0.45
 ---
 # YOLO Object Detection
 
@@ -59,6 +71,14 @@ Returns JSON with:
 - `image_path`
 - `detections`
 - `count`
+
+## Errors and exit codes
+- Error results are JSON-encoded and exit nonzero, including maix failures,
+  missing model/image load errors and total fallback failure.
+- Boolean-like string values for `capture` (e.g. `"false"`) are parsed as
+  booleans instead of being treated as truthy.
+- On success the result is also written to `/tmp/yolo_output.txt` for the
+  legacy program check.
 
 ## Operational Notes
 

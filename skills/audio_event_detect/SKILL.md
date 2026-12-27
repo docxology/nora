@@ -21,3 +21,14 @@ returns:
 ---
 # audio_event_detect
 Detects simple environmental audio events from a WAV file using RMS and peak amplitude.
+
+Uses only the Python standard library (`wave`, `array`, `math`) and supports
+8/16/24/32-bit PCM WAV files on Python 3.11 through 3.13 (no `audioop`).
+`audio_path` must be absolute, contain no `..` traversal, and resolve under
+configured roots (`NORA_TRUSTED_ROOTS`, `NORA_MEDIA_DIRS`, `NORA_MEDIA_DIR`,
+`NORA_CAPTURE_DIR`, `$NORA_STATE_DIR/media`), the dedicated `/tmp/nora` root,
+or the exact legacy capture files (`/tmp/capture.wav`, `/tmp/record.wav`,
+`/tmp/test_audio.wav`, `/tmp/environment_event.wav`, `/tmp/audio.wav`,
+`/tmp/test_mic.wav`). Arbitrary `/tmp` files and symlink escapes are rejected.
+Invalid thresholds, missing files or unreadable audio emit a JSON
+`status: "error"` object and exit nonzero.

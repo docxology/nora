@@ -4,6 +4,21 @@ import gc
 import os
 import sys
 
+
+def fail(message, **extra):
+    payload = {"status": "error", "message": message}
+    payload.update(extra)
+    print(json.dumps(payload))
+    sys.exit(1)
+
+
+def as_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
 try:
     import maix
     from maix import nn
@@ -103,6 +118,8 @@ def main():
         # Read params from stdin
         try:
             params = json.load(sys.stdin)
+            if not isinstance(params, dict):
+                params = {}
             width = int(params.get("width", 320))
             height = int(params.get("height", 240))
             model_path = params.get("model_path", model_path)
@@ -110,32 +127,25 @@ def main():
             threshold = float(params.get("threshold", 0.5))
             iou = float(params.get("iou", params.get("iou_threshold", 0.45)))
             model_family = params.get("model_family", params.get("model_type", "auto"))
-            capture = bool(params.get("capture", False))
+            capture = as_bool(params.get("capture", False))
         except Exception:
             pass
 
         # Validate model
         if not os.path.exists(model_path):
-            print(json.dumps({"status": "error", "message": f"Model not found: {model_path}"}))
-            return
+            fail(f"Model not found: {model_path}", model_path=model_path)
 
         # Initialize YOLO first to reserve model/NPU memory before camera buffers.
         try:
             yolo, constructor = construct_yolo(model_path, model_family)
         except Exception as e:
-            print(json.dumps({"status": "error", "message": f"YOLO init failed: {e}"}))
-            return
+            fail(f"YOLO init failed: {e}", model_path=model_path)
 
         if not capture and os.path.exists(image_path):
             try:
                 img = maix.image.load(image_path)
             except Exception as exc:
-                print(json.dumps({
-                    "status": "error",
-                    "message": f"image load failed: {exc}",
-                    "image_path": image_path,
-                }))
-                return
+                fail(f"image load failed: {exc}", image_path=image_path)
         else:
             from maix import camera
             # Initialize camera with ION heap only when capture is requested or
@@ -144,8 +154,7 @@ def main():
             cam = camera.Camera(width, height, buff_num=2)
             img = cam.read()
             if img is None:
-                print(json.dumps({"status": "error", "message": "camera.read() returned None"}))
-                return
+                fail("camera.read() returned None")
             img.save(image_path)
         
         # Run inference
@@ -175,6 +184,7 @@ def main():
         
     except Exception as e:
         print(json.dumps({"status": "error", "message": str(e)}))
+        sys.exit(1)
     finally:
         # Cleanup
         if cam: del cam

@@ -12,5 +12,28 @@ if [ ! -x "$SKILLS_DIR/run_yolo/run.sh" ]; then
     exit 1
 fi
 
-printf '{"backend":"maix","model_family":"%s","model_path":"%s","image_path":"%s","threshold":%s}' \
-    "$FAMILY" "$MODEL" "$IMAGE" "$THRESHOLD" | "$SKILLS_DIR/run_yolo/run.sh"
+PAYLOAD=$(python3 - "$FAMILY" "$MODEL" "$IMAGE" "$THRESHOLD" <<'PY'
+import json
+import math
+import sys
+
+family, model, image, threshold_raw = sys.argv[1:5]
+try:
+    threshold = float(threshold_raw)
+except ValueError:
+    raise SystemExit("threshold must be numeric")
+if not math.isfinite(threshold):
+    raise SystemExit("threshold must be finite")
+print(json.dumps({
+    "backend": "maix",
+    "model_family": family,
+    "model_path": model,
+    "image_path": image,
+    "threshold": threshold,
+}))
+PY
+) || {
+    echo '{"status":"error","message":"threshold must be a finite number"}'
+    exit 1
+}
+printf '%s' "$PAYLOAD" | "$SKILLS_DIR/run_yolo/run.sh"

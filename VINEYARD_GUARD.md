@@ -34,7 +34,7 @@ weather, sensor state, or forecast.
 
 The validated board runtime uses:
 
-- PicoClaw gateway version label `vineyard-guard-tool-first-20260612`.
+- PicoClaw gateway version label `vineyard-guard-proactive-field-20260801.2`.
 - PicoClaw launcher version label `vineyard-guard-task-runner-20260612`.
 - PicoClaw launcher served on port `18800`.
 - PicoClaw launcher `/runtime` page with:
@@ -348,7 +348,8 @@ provenance. It does not use SIGPAC to choose a meteorological station. A GPS
 query may return adjacent recintos; unresolved matches must be reviewed rather
 than selected silently.
 
-Run the provisioner against a mounted SD-card rootfs:
+Run the provisioner from the application repository's `board/` folder against a
+mounted SD-card rootfs:
 
 ```bash
 python3 scripts/provision_vineyard_sd.py \
@@ -358,7 +359,8 @@ python3 scripts/provision_vineyard_sd.py \
   --require-sigpac
 ```
 
-See [Vineyard board and SD-card provisioning](docs/vineyard-sd-card-provisioning.md).
+The provisioning guide is `docs/vineyard-sd-card-provisioning.md` in the
+application repository's `board/` folder.
 
 ## Hardware And Farm Health
 
@@ -396,23 +398,24 @@ risk values, hardware status, or treatment advice.
 The PicoClaw fork/variant is not stored as an opaque board binary in git. It is
 stored as:
 
-- a source patch: `patches/sipeed-picoclaw-structured-telegram.patch`;
-- a launcher runtime UI patch:
-  `patches/sipeed-picoclaw-runtime-dashboard.patch`;
-- a tool-first gateway and Task Runner patch:
-  `patches/sipeed-picoclaw-task-runner-tool-first.patch`;
+- current combined patch: `patches/sipeed-picoclaw-task-runner-tool-first.patch`
+  (includes the superseded structured-Telegram and runtime-dashboard changes,
+  retained under `patches/` for historical reference);
 - a deployment runbook: `docs/picoclaw-gateway-board-sync.md`;
-- Vineyard Guard runtime docs and skill sources in this repo.
+- Vineyard Guard runtime docs and skill sources live in the application
+  repository.
 
 The compiled RISC-V gateway is deployed to:
 ```text
 /opt/picoclaw/picoclaw
 ```
 
-Current deployed gateway checksum:
+Current deployed gateway checksum (authoritative deployment record:
+[`docs/picoclaw-gateway-board-sync.md`](docs/picoclaw-gateway-board-sync.md);
+rebuilds may produce a different checksum):
 
 ```text
-3517901aa586826a86db04ad6ca0c9c5c50e8428b986eaa50bb152bc211a7410
+240231327d8119beb1353dbb37c61a49a76f0236f015eac502de5485acab7607
 ```
 
 Current deployed launcher checksum:

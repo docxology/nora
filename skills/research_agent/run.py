@@ -46,7 +46,7 @@ def read_params():
     params = {}
     if raw.strip():
         try:
-            loaded = json.loads(raw)
+            loaded = engine.json_loads(raw)
             if isinstance(loaded, dict):
                 params = loaded
         except ValueError:
@@ -81,16 +81,67 @@ def as_list(value, fallback):
     return [item.strip() for item in str(value).split(",") if item.strip()]
 
 
-def pack_directories(params):
+def trusted_pack_roots():
+    """Directories whose packs are trusted to run code at import time."""
+    roots = [
+        Path(_SKILL_DIR).resolve().parent,
+        Path("/opt/nora/packs"),
+        Path("/root/.picoclaw/workspace/skills"),
+    ]
+    for item in as_list(os.environ.get("NORA_PACK_DIRS"), ()):
+        roots.append(Path(item))
+    resolved = []
+    for root in roots:
+        try:
+            candidate = root.resolve(strict=False)
+        except OSError:
+            continue
+        if candidate not in resolved:
+            resolved.append(candidate)
+    return resolved
+
+
+def within_roots(path, roots):
+    """Canonical path inside one of ``roots``; symlinks are resolved first."""
+    candidate = Path(path)
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return None
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    return None
+
+
+def pack_directories(params, errors=None):
     """Where to look for domain packs.
 
     Defaults to the sibling skill directories, so installing a domain skill is
-    all it takes to register its analyses.
+    all it takes to register its analyses. An explicit ``pack_dirs`` is
+    restricted to trusted pack roots: a pack is code executed at import time.
     """
     explicit = params.get("pack_dirs")
+    roots = trusted_pack_roots()
     if explicit is not None:
-        return as_list(explicit, ())
-    skills_root = Path(_SKILL_DIR).parent
+        allowed = []
+        for item in as_list(explicit, ()):
+            resolved = within_roots(item, roots)
+            if resolved is None:
+                if errors is not None:
+                    errors.append({
+                        "pack": str(item),
+                        "error": "pack directory is outside the trusted pack roots",
+                    })
+                continue
+            allowed.append(str(resolved))
+        return allowed
+    skills_root = Path(_SKILL_DIR).resolve().parent
     candidates = [str(skills_root)]
     workspace = Path("/root/.picoclaw/workspace/skills")
     if workspace.is_dir() and str(workspace) != str(skills_root):
@@ -173,7 +224,7 @@ def budget_from(params):
 
 
 def load_environment(params, errors):
-    packs = engine.load_packs(pack_directories(params), errors)
+    packs = engine.load_packs(pack_directories(params, errors), errors)
     registry = engine.build_registry(packs, analyses.BUILTIN_ANALYSES)
     context = build_context(params, packs)
     return packs, registry, context
@@ -186,16 +237,20 @@ def builtin_questions(connection, context):
     questions it has framed and cannot measure, and which single addition would
     unlock the most of them. Weekly, because a gap does not change hourly.
     """
-    return [engine.open_question(
+    question = engine.open_question(
         connection,
         str(context.get("subject") or "board"),
         "the board has framed questions it cannot measure",
         "coverage_gaps",
-        {"min_interval_seconds": 7 * 24 * 3600},
+        {"min_interval_seconds": 7 * 24 * 3600, "recurring": True},
         source=engine.SOURCE_PACK,
         origin="builtin",
         priority=35,
-    )]
+    )
+    if question.get("status") == engine.QUESTION_ANSWERED:
+        engine.mark_question(connection, question["id"], status=engine.QUESTION_OPEN)
+        question["status"] = engine.QUESTION_OPEN
+    return [question]
 
 
 def pack_questions(connection, packs, context):
@@ -236,6 +291,21 @@ def pack_questions(connection, packs, context):
     return raised
 
 
+def _source_paths(value, paths, seen):
+    if isinstance(value, dict):
+        if value.get("kind") in {"sqlite", "sqlite_catalog"} and value.get("path"):
+            paths.append(str(value["path"]))
+        for key, inner in value.items():
+            if key == "records":
+                continue
+            _source_paths(inner, paths, seen)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if id(item) in seen:
+                continue
+            _source_paths(item, paths, seen)
+
+
 def evidence_paths(packs, context, limits):
     """Evidence and analysis contracts whose changes invalidate a quiet cycle."""
     paths = [
@@ -244,7 +314,20 @@ def evidence_paths(packs, context, limits):
     ]
     paths.extend(
         str(Path(_SKILL_DIR) / name)
-        for name in ("engine.py", "analyses.py", "comparisons.py", "experiments.py")
+        for name in ("engine.py", "analyses.py", "comparisons.py", "experiments.py", "run.py")
+    )
+    # Database files read through packs or schema catalogues are evidence too:
+    # appending rows must wake the next cycle instead of waiting for the idle
+    # recheck.
+    seen_sources = set()
+    _source_paths(
+        {
+            "series": context.get("series") or [],
+            "catalog_sources": context.get("catalog_sources") or [],
+            "calibration_sources": context.get("calibration_sources") or {},
+        },
+        paths,
+        seen_sources,
     )
     for pack in packs:
         if pack.get("path"):
@@ -501,11 +584,25 @@ def mode_decision(connection, params):
             "status": "error",
             "error": "finding_id and decision (accepted|rejected|deferred|corrected) are required",
         }
+    drafts_dir = params.get("task_drafts_dir")
+    if drafts_dir:
+        state = Path(params.get("state_dir") or DEFAULT_STATE_DIR).resolve(strict=False)
+        roots = [
+            state,
+            Path(engine.DEFAULT_DRAFTS_DIR).resolve(strict=False),
+            Path("/root/.picoclaw/workspace/research").resolve(strict=False),
+            Path("/opt/nora/state").resolve(strict=False),
+        ]
+        if within_roots(drafts_dir, roots) is None:
+            return {
+                "status": "error",
+                "error": "task_drafts_dir is outside the trusted output roots",
+            }
     record = engine.record_decision(
         connection, int(finding_id), decision,
         option_id=params.get("option_id"), note=params.get("note"),
         source=str(params.get("source") or "human"),
-        drafts_dir=params.get("task_drafts_dir"),
+        drafts_dir=drafts_dir,
     )
     if not record:
         return {"status": "error", "error": "finding not found"}
@@ -524,6 +621,7 @@ def mode_decision(connection, params):
         "option_id": params.get("option_id"),
         "watch": watch,
         "follow_up_question": record.get("follow_up_question"),
+        "follow_up_error": record.get("follow_up_error"),
         "drafted_task": record.get("drafted_task"),
         "executed_action": False,
         "message": (
@@ -597,13 +695,8 @@ def main():
             result = {
                 "status": "success", "mode": mode,
                 "findings": [
-                    engine.compact_finding(item) for item in engine.list_findings(
-                        connection, params.get("subject"),
-                        engine.VERDICT_MATERIAL, int(params.get("limit") or 20),
-                    )
-                    if (
-                        item.get("status") == "open"
-                        and not engine.autonomous_only_finding(item)
+                    engine.compact_finding(item) for item in engine.reportable_findings(
+                        connection, params.get("subject"), int(params.get("limit") or 20),
                     )
                 ],
             }
@@ -650,10 +743,10 @@ def main():
             result = mode_self_test(connection, params)
         else:
             result = {"status": "error", "error": f"unsupported mode: {mode}"}
-        print(json.dumps(result, ensure_ascii=False, default=str))
+        print(engine.json_text(result))
         return 0 if result.get("status") in {"success", "skipped"} else 1
     except Exception as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        print(engine.json_text({"status": "error", "error": str(exc)}))
         return 1
 
 

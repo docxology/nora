@@ -17,6 +17,7 @@ decided once, on that first new sample.
 
 import datetime as dt
 import math
+import time
 
 import analyses
 import engine
@@ -29,7 +30,9 @@ STEP_ALPHA = 0.01
 CONFIRM_ALPHA = 0.05
 MIN_CONFIRM_PAIRS = 30
 MAX_CONFIRM_PAIRS = 200
-CONFIRM_MAX_LINES = 5000
+# A confirmation reads a time-filtered slice after the discovery, bounded by
+# bytes rather than by a fixed row count that breaks at subdaily cadence.
+CONFIRM_MAX_BYTES = 16 * 1024 * 1024
 CONFIRMABLE = ("lagged_association", "timed_association")
 # A day number far from the ends of the calendar, for the shared statistics
 # helper that expects dates.
@@ -253,18 +256,31 @@ def confirm_association(ctx):
     step, lag = float(params["step_seconds"]), int(params["lag_steps"])
     expected, needed = float(params["expected_rho"]), int(params["required_pairs"])
     daily = step == 86400.0
+    now = ctx.get("now") or engine.utcnow()
+    today = now.date() if isinstance(now, dt.datetime) else now
     series = []
     for name in ("driver", "response"):
         spec = dict(params[name])
         source = dict(spec.get("source") or {})
-        source["limit" if source.get("kind") == "sqlite" else "max_lines"] = CONFIRM_MAX_LINES
+        kind = str(source.get("kind") or "journal")
+        # Only observations recorded after the discovery count, so the read is
+        # time-filtered instead of capped by a fixed number of tail rows.
+        source["not_before"] = found_at.isoformat()
+        if kind == "sqlite":
+            source["limit"] = None
+        else:
+            source.pop("max_lines", None)
+            source["max_bytes"] = max(
+                int(source.get("max_bytes") or 0), CONFIRM_MAX_BYTES,
+            )
         spec["source"] = source
         if daily:
-            # The first whole day after the discovery is the first new day.
+            # The first whole day after the discovery is the first new day,
+            # and today's still-partial day never decides the test.
             series.append({
                 dt.date.fromisoformat(day).toordinal(): value
                 for day, value in analyses.load_daily(ctx, spec).items()
-                if day > found_at.date().isoformat()
+                if found_at.date().isoformat() < day < today.isoformat()
             })
         else:
             series.append(binned(channel_points(ctx, spec, after=found_at), step,
@@ -352,6 +368,14 @@ def notebook(connection):
 def scan_running_experiments(connection, context, limits=None):
     """Pair the channels of running experiments that overlap in time."""
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
+    deadline = limits.get("deadline_monotonic")
+    max_checks = int(context.get("max_pair_checks") or limits.get("max_pair_checks") or 2000)
+
+    def expired():
+        return deadline is not None and time.monotonic() >= float(deadline)
+
+    if expired():
+        return []
     channels = []
     for path in analyses.journal_paths(context.get("journal_dirs"), int(limits["max_files"])):
         records = analyses.read_journal(path, max_lines=int(limits["max_lines"]))
@@ -372,21 +396,30 @@ def scan_running_experiments(connection, context, limits=None):
                 "window": (min(moments), max(moments)),
             })
     raised = []
+    budget = int(context.get("max_new_pairs") or 2)
+    known = {row["fingerprint"] for row in connection.execute(
+        "SELECT fingerprint FROM questions"
+    )}
+    checked = 0
     for index, second in enumerate(channels):
         for first in channels[:index]:
-            if len(raised) >= int(context.get("max_new_pairs") or 2):
+            if len(raised) >= budget or checked >= max_checks or expired():
                 return raised
+            checked += 1
             if min(first["window"][1], second["window"][1]) <= \
                     max(first["window"][0], second["window"][0]):
                 continue
+            params = {name: {key: channel[key] for key in ("source", "key", "label")}
+                      for name, channel in (("driver", first), ("response", second))}
+            # A growing record can show what a short one could not.
+            params["min_interval_seconds"] = 3600
+            claim = f"{first['label']} and {second['label']} are related"
+            if engine.question_fingerprint(
+                second["subject"], "timed_association", params,
+            ) in known:
+                continue
             question = engine.open_question(
-                connection, second["subject"],
-                f"{first['label']} and {second['label']} are related",
-                "timed_association",
-                {name: {key: channel[key] for key in ("source", "key", "label")}
-                 for name, channel in (("driver", first), ("response", second))}
-                # A growing record can show what a short one could not.
-                | {"min_interval_seconds": 3600},
+                connection, second["subject"], claim, "timed_association", params,
                 source=engine.SOURCE_SIGNAL,
                 origin=f"timed:{first['name']}~{second['name']}", priority=45,
             )

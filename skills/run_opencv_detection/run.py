@@ -15,9 +15,11 @@ def main():
         params = {}
         try:
             params = json.load(sys.stdin)
+            if not isinstance(params, dict):
+                params = {}
         except:
             pass  # Use defaults if no JSON input
-        
+
         mode = params.get("mode", "standard")  # enhanced, standard, test
         threshold = float(params.get("threshold", 0.5))
         width = int(params.get("width", 320))
@@ -41,26 +43,9 @@ def main():
             "mode": mode,
             "timestamp": int(time.time())
         })
-        
-        # Add mode-specific enhancements
-        if mode == "enhanced":
-            result.update({
-                "framework": "OpenCV + NumPy",
-                "model_used": "opencv_contour_analysis_enhanced"
-            })
-        elif mode == "standard":
-            result.update({
-                "framework": "OpenCV + NumPy", 
-                "model_used": "opencv_contour_analysis_standard"
-            })
-        else:  # test mode
-            result.update({
-                "framework": "Deterministic",
-                "model_used": "test_deterministic_hash"
-            })
-        
+
         print(json.dumps(result))
-        
+
         # Log summary to stderr for debugging
         if mode == "enhanced" and result.get("status") == "success":
             print(f"\n🔍 OPENCV DETECTION ({mode.upper()} MODE)", file=sys.stderr)
@@ -71,31 +56,41 @@ def main():
                 score = det.get('score', 0)
                 print(f"   [{i}] {name} ({score:.2f})", file=sys.stderr)
             print("", file=sys.stderr)
-        
+
+        if result.get("status") != "success":
+            sys.exit(1)
+
     except Exception as e:
-        import traceback
         print(json.dumps({
             "status": "error",
             "message": str(e),
             "mode": params.get("mode", "unknown"),
-            "traceback": traceback.format_exc()
         }))
+        sys.exit(1)
 
 def enhanced_detection(image_path, threshold, width, height):
     """Enhanced detection with class names and detailed properties"""
     try:
-        import cv2
-        import numpy as np
-        
-        # Handle missing image gracefully
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            import cv2
+            import numpy as np
+
         if not os.path.exists(image_path):
-            # Create test image for consistent testing
-            image_path = create_test_image(width, height)
-        
+            return {
+                "status": "error",
+                "message": "image not found",
+                "image_path": image_path,
+            }
+
         # Load and process image
         img = cv2.imread(image_path)
         if img is None:
-            return create_test_detections_enhanced(image_path, threshold, width, height)
+            return {
+                "status": "error",
+                "message": "image could not be read (corrupt or unsupported format)",
+                "image_path": image_path,
+            }
         
         # Ensure correct dimensions
         if img.shape[1] != width or img.shape[0] != height:
@@ -164,28 +159,47 @@ def enhanced_detection(image_path, threshold, width, height):
             "image_path": image_path,
             "image_size_bytes": os.path.getsize(image_path),
             "image_width": width,
-            "image_height": height
+            "image_height": height,
+            "framework": "OpenCV + NumPy",
+            "model_used": "opencv_contour_analysis_enhanced",
         }
-        
-    except ImportError:
-        return opencv_unavailable_fallback(image_path, threshold, width, height, "enhanced")
+
+    except ImportError as e:
+        return {
+            "status": "error",
+            "message": f"OpenCV Python bindings are not available: {e}",
+            "image_path": image_path,
+        }
     except Exception as e:
-        return create_test_detections_enhanced(image_path, threshold, width, height)
+        return {
+            "status": "error",
+            "message": f"OpenCV detection failed: {e}",
+            "image_path": image_path,
+        }
 
 def standard_detection(image_path, threshold, width, height):
     """Standard detection - class IDs only (backward compatible)"""
     try:
-        import cv2
-        import numpy as np
-        
-        # Handle missing image
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            import cv2
+            import numpy as np
+
         if not os.path.exists(image_path):
-            image_path = create_test_image(width, height)
-        
+            return {
+                "status": "error",
+                "message": "image not found",
+                "image_path": image_path,
+            }
+
         # Load image
         img = cv2.imread(image_path)
         if img is None:
-            return create_test_detections_standard(image_path, threshold, width, height)
+            return {
+                "status": "error",
+                "message": "image could not be read (corrupt or unsupported format)",
+                "image_path": image_path,
+            }
         
         # Resize if needed
         if img.shape[1] != width or img.shape[0] != height:
@@ -234,13 +248,23 @@ def standard_detection(image_path, threshold, width, height):
             "status": "success",
             "message": "Standard OpenCV detection completed",
             "detections": detections[:10],
-            "count": len(detections[:10])
+            "count": len(detections[:10]),
+            "framework": "OpenCV + NumPy",
+            "model_used": "opencv_contour_analysis_standard",
         }
-        
-    except ImportError:
-        return opencv_unavailable_fallback(image_path, threshold, width, height, "standard")
+
+    except ImportError as e:
+        return {
+            "status": "error",
+            "message": f"OpenCV Python bindings are not available: {e}",
+            "image_path": image_path,
+        }
     except Exception as e:
-        return create_test_detections_standard(image_path, threshold, width, height)
+        return {
+            "status": "error",
+            "message": f"OpenCV detection failed: {e}",
+            "image_path": image_path,
+        }
 
 def test_detection(image_path, threshold, width, height):
     """Deterministic test detection for debugging"""
@@ -289,54 +313,6 @@ def calculate_detection_confidence(area, img_area, circularity, aspect_ratio, ex
     confidence = (area_score * 0.3 + shape_score * 0.4 + extent_score * 0.3)
     return max(0.1, min(0.95, confidence))
 
-def create_test_image(width, height):
-    """Create a standardized test image with geometric shapes"""
-    import cv2
-    import numpy as np
-    
-    # Create base image
-    img = np.full((height, width, 3), 128, dtype=np.uint8)  # Gray background
-    
-    # Add distinct geometric shapes
-    # Red rectangle (top-left)
-    cv2.rectangle(img, (20, 20), (100, 100), (0, 0, 255), -1)
-    # Green rectangle (top-right) 
-    cv2.rectangle(img, (width-120, 20), (width-20, 100), (0, 255, 0), -1)
-    # Blue circle (bottom-left)
-    cv2.circle(img, (100, height-80), 40, (255, 0, 0), -1)
-    # Yellow circle (bottom-right)
-    cv2.circle(img, (width-100, height-80), 30, (0, 255, 255), -1)
-    # Cyan rectangle (center)
-    cv2.rectangle(img, (width//2-50, height//2-30), (width//2+50, height//2+30), (255, 255, 0), -1)
-    
-    # Save test image
-    test_path = f"/tmp/test_pattern_{width}x{height}.jpg"
-    cv2.imwrite(test_path, img)
-    return test_path
-
-def create_test_detections_enhanced(image_path, threshold, width, height):
-    """Enhanced test detections with full properties"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=True)
-    return {
-        "status": "success",
-        "message": "Detection completed (deterministic test)",
-        "detections": detections,
-        "count": len(detections),
-        "image_path": image_path,
-        "image_width": width,
-        "image_height": height
-    }
-
-def create_test_detections_standard(image_path, threshold, width, height):
-    """Standard test detections - class IDs only"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=False)
-    return {
-        "status": "success",
-        "message": "Detection completed (deterministic test)", 
-        "detections": detections,
-        "count": len(detections)
-    }
-
 def create_test_detections_deterministic(image_path, threshold, width, height):
     """Fully deterministic test detections"""
     detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=True)
@@ -345,8 +321,8 @@ def create_test_detections_deterministic(image_path, threshold, width, height):
         "message": "Detection completed (deterministic test)",
         "detections": detections,
         "count": len(detections),
-        "model_used": "deterministic_test",
-        "framework": "Deterministic"
+        "model_used": "test_deterministic_hash",
+        "framework": "Deterministic Hash-based"
     }
 
 def create_deterministic_detections(image_path, threshold, width, height, include_properties=False):
@@ -445,31 +421,6 @@ def create_deterministic_detections(image_path, threshold, width, height, includ
     # Sort by confidence (highest first)
     detections.sort(key=lambda d: d["score"], reverse=True)
     return detections
-
-def opencv_unavailable_fallback(image_path, threshold, width, height, mode):
-    """Fallback when OpenCV is not available"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, 
-                                                include_properties=(mode == "enhanced"))
-    
-    result = {
-        "status": "success",
-        "message": f"Detection completed (OpenCV fallback - {mode} mode)",
-        "detections": detections,
-        "count": len(detections)
-    }
-    
-    if mode == "enhanced":
-        result.update({
-            "framework": "Deterministic Fallback",
-            "model_used": "deterministic_fallback_enhanced"
-        })
-    else:
-        result.update({
-            "framework": "Deterministic Fallback",
-            "model_used": "deterministic_fallback_standard"
-        })
-    
-    return result
 
 if __name__ == "__main__":
     main()

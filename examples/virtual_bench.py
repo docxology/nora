@@ -21,6 +21,7 @@ from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[1] / "skills"
 SAMPLE_SECONDS = 0.1
+CALL_TIMEOUT = 120
 
 LAMP = """#!/usr/bin/env python3
 import json, os
@@ -34,13 +35,74 @@ print(json.dumps({"status": "success", "lux": 900 * (1 - math.exp(-power / 40)) 
 """
 
 
-def call(skill, **params):
-    done = subprocess.run([str(SKILLS / skill / "run.sh")], input=json.dumps(params),
-                          text=True, capture_output=True, check=False)
-    answer = json.loads(done.stdout)
-    if answer["status"] == "error":
-        raise SystemExit(f"{skill}: {answer['error']}")
+def parse_skill_output(stdout):
+    """Read the JSON object a skill printed, tolerating log lines before it."""
+    text = (stdout or "").strip()
+    if not text:
+        raise ValueError("skill produced no output")
+    try:
+        answer = json.loads(text)
+    except json.JSONDecodeError:
+        answer = None
+    if isinstance(answer, dict):
+        return answer
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            candidate = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict):
+            return candidate
+    decoder = json.JSONDecoder()
+    found = None
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            candidate, _end = decoder.raw_decode(text, index)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict):
+            found = candidate
+    if found is not None:
+        return found
+    raise ValueError("skill output did not contain a JSON object")
+
+
+def run_skill_script(script, params, timeout=None, name=None):
+    label = name or Path(script).parent.name
+    limit = CALL_TIMEOUT if timeout is None else timeout
+    try:
+        done = subprocess.run(
+            [str(script)],
+            input=json.dumps(params),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=limit,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"{label}: timed out after {limit:g}s") from exc
+    if done.returncode != 0:
+        detail = (done.stderr or "").strip() or (done.stdout or "").strip()
+        suffix = f": {detail[-500:]}" if detail else ""
+        raise SystemExit(f"{label}: exited with code {done.returncode}{suffix}")
+    try:
+        answer = parse_skill_output(done.stdout)
+    except ValueError as exc:
+        detail = (done.stderr or "").strip()
+        suffix = f" (stderr: {detail[-500:]})" if detail else ""
+        raise SystemExit(f"{label}: invalid JSON output: {exc}{suffix}") from exc
+    if answer.get("status") == "error":
+        raise SystemExit(f"{label}: {answer.get('error')}")
     return answer
+
+
+def call(skill, timeout=None, **params):
+    return run_skill_script(SKILLS / skill / "run.sh", params, timeout=timeout, name=skill)
 
 
 def install(folder, name, script):
@@ -88,9 +150,9 @@ def main():
         if not result["learned"]:
             raise SystemExit(f"   not learned: {result['problem']}")
         print(f"   learned after {result['experiments']} experiments, saved as the skill set_light")
-        answer = subprocess.run([str(learned / "set_light" / "run.sh")], input='{"target": 500}',
-                                text=True, capture_output=True, check=False)
-        answer = json.loads(answer.stdout)
+        answer = run_skill_script(
+            learned / "set_light" / "run.sh", {"target": 500}, name="set_light",
+        )
         print(f"   asked for 500 lux: power {answer['setting']:.1f}, measured {answer['measured']:.0f} lux")
 
         print("2. The reactor is connected and runs")
