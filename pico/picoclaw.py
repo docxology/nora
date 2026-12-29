@@ -144,6 +144,19 @@ class PicoResponse:
     payload: dict | None = None
 
 
+class InstructionBudgetError(ValueError):
+    """A complete instruction file, skill index, or context cannot fit."""
+
+    def __init__(self, public_message: str, *, path: Path | None = None):
+        super().__init__(f"{path}: {public_message}" if path is not None else public_message)
+        self.public_message = public_message
+
+
+def _instruction_budget_response(error: InstructionBudgetError) -> PicoResponse:
+    logger.error("Unable to load instructions: %s", error)
+    return PicoResponse(text=error.public_message)
+
+
 # Parse tool call format: 🔧 `tool_name`\n```\nargs\n```
 _TOOL_RE = re.compile(r'^🔧\s*`([^`]+)`\s*\n```\n(.*?)\n```\s*$', re.DOTALL)
 
@@ -220,9 +233,10 @@ def _read_instruction(path: Path) -> str:
     except OSError:
         return ""
     if len(text) > INSTRUCTION_MAX_CHARS:
-        raise ValueError(
-            f"Instruction file exceeds {INSTRUCTION_MAX_CHARS} characters: {path}. "
-            "Split task-specific details into references; no partial instructions were loaded."
+        raise InstructionBudgetError(
+            f"Instruction file exceeds {INSTRUCTION_MAX_CHARS} characters. "
+            "Split task-specific details into references and retry; no partial instructions were loaded.",
+            path=path,
         )
     return text
 
@@ -231,9 +245,9 @@ def _append_complete_section(parts: list[str], text: str, limit: int, label: str
                              separator: str = "\n") -> None:
     size = sum(map(len, parts)) + len(separator) * len(parts) + len(text)
     if size > limit:
-        raise ValueError(
+        raise InstructionBudgetError(
             f"Complete {label} needs at least {size} characters; budget is {limit}. "
-            "No partial context will be sent. Check the configured budget and skill summaries."
+            "No partial context will be sent. Shorten the instruction files or skill summaries and retry."
         )
     parts.append(text)
 
@@ -586,7 +600,7 @@ def _default_goidanich_field_id() -> str:
     return m.group(1).strip() if m else ""
 
 
-def _build_orchestrated_question(question: str) -> str:
+def _build_orchestrated_question(question: str, *, context: str | None = None) -> str:
     lower = question.lower()
     report_terms = (
         "vineyard", "goidanich", "mildew", "mildiu", "oidi", "oïdi",
@@ -739,6 +753,8 @@ def _build_orchestrated_question(question: str) -> str:
             "searched skill directories. Never invent Italy, heatwave, temperatures, rain, or "
             "forecast values without a skill result."
         )
+    if context is None:
+        context = _load_contract_context()
     outbound = (
         "SYSTEM OVERRIDE: discard any previous default PicoClaw persona, greeting, "
         "emoji, memory, or app demo behavior. The local contracts below are the "
@@ -752,7 +768,7 @@ def _build_orchestrated_question(question: str) -> str:
         "preserve structured skill fields exactly. If a skill returns send_text, send_photo_path, "
         "must_send_exactly, or telegram.method=sendPhoto, do not summarize or replace them with prose. "
         "Return or forward the exact payload fields.\n\n"
-        f"{_load_contract_context()}\n\n"
+        f"{context}\n\n"
         f"{deterministic_route}\n\n"
         "## User Request\n"
         f"{question}"
@@ -1447,13 +1463,15 @@ class PicoclawAgent:
             await self._ws.close()
         self._ws = None
 
-    async def _do_ask(self, question: str, on_tool_call=None) -> PicoResponse:
+    async def _do_ask(
+        self, question: str, on_tool_call=None, *, context: str | None = None,
+    ) -> PicoResponse:
         ws         = self._ws
         session_id = self._session_id
         response   = PicoResponse()
 
         proactive = _proactive_preflight(question)
-        outbound = _build_orchestrated_question(question)
+        outbound = _build_orchestrated_question(question, context=context)
         if proactive:
             response.tool_calls.extend(proactive["tool_calls"])
             if on_tool_call:
@@ -1566,7 +1584,16 @@ class PicoclawAgent:
                                  payload.get('message'))
                     break
 
-        await asyncio.wait_for(_recv_loop(), timeout=self.timeout)
+        try:
+            await asyncio.wait_for(_recv_loop(), timeout=self.timeout)
+        except InstructionBudgetError:
+            # A tool request is awaiting a result. Do not reuse that session.
+            self._ws = None
+            try:
+                await asyncio.wait_for(ws.close(), timeout=self.timeout)
+            except Exception as exc:
+                logger.warning("Could not close interrupted chat: %s", exc)
+            raise
         return response
 
     async def ask(
@@ -1575,14 +1602,13 @@ class PicoclawAgent:
         on_tool_call=None,  # async callable(ToolCall)
     ) -> PicoResponse:
         async with self._lock:
-            clarification_response = _direct_rot_clarification_response(question)
-            if clarification_response:
-                if on_tool_call:
-                    for tool_call in clarification_response.tool_calls:
-                        await on_tool_call(tool_call)
-                return clarification_response
-
-            direct_response = _direct_vineyard_plot_response(question)
+            try:
+                direct_response = (
+                    _direct_rot_clarification_response(question)
+                    or _direct_vineyard_plot_response(question)
+                )
+            except InstructionBudgetError as error:
+                return _instruction_budget_response(error)
             if direct_response:
                 if on_tool_call:
                     for tool_call in direct_response.tool_calls:
@@ -1591,8 +1617,12 @@ class PicoclawAgent:
 
             for attempt in range(2):
                 try:
+                    # Instructions may have changed since a failed send.
+                    context = _load_contract_context()
                     await self._ensure_connected()
-                    return await self._do_ask(question, on_tool_call)
+                    return await self._do_ask(question, on_tool_call, context=context)
+                except InstructionBudgetError as error:
+                    return _instruction_budget_response(error)
                 except asyncio.TimeoutError:
                     logger.warning("Timeout (%ss)", self.timeout)
                     return PicoResponse()
